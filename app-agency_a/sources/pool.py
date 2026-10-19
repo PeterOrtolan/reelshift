@@ -179,6 +179,15 @@ def pull_pool(count: int) -> list[SourceItem]:
         )
         return []
 
+    # Direction: default asc (oldest-first). SOURCES_ORDER=desc reverses
+    # so we consume the newest N first — useful when two deployments share
+    # one source folder and should not overlap (one consumes oldest-first,
+    # the other newest-first).
+    _order = os.environ.get("SOURCES_ORDER", "asc").strip().lower()
+    if _order == "desc":
+        remotes = list(reversed(remotes))
+        log.info("pool: SOURCES_ORDER=desc — consuming newest-first")
+
     downloaded: list[SourceItem] = []
     _INBOX_DIR.mkdir(parents=True, exist_ok=True)
     for remote in remotes[:count]:

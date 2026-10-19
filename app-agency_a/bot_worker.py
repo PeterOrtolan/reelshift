@@ -1762,26 +1762,44 @@ async def post_queue_item(app, queue_idx):
         admin_id = app.bot_data.get("allowed_user_ids", [None])[0]
         if admin_id:
             try:
-                # Build failed accounts list for the Day complete message
+                # Build detailed failed-posts report for the Day complete message.
+                # Lists ALL failed posts (not just first per account), grouped by account,
+                # with post number, scheduled time, and full error message (truncated).
                 _failed_items = [it for it in state.get("queue", []) if it.get("status") == "failed"]
                 _failed_by_acc = {}
                 for _it in _failed_items:
                     _acc = _it.get("account", "?")
-                    _err = (_it.get("error") or "unknown")[:120]
-                    if _acc not in _failed_by_acc:
-                        _failed_by_acc[_acc] = _err
+                    _failed_by_acc.setdefault(_acc, []).append(_it)
                 _failed_lines = ""
                 if _failed_by_acc:
-                    _failed_lines = "\n\n❌ Failed accounts:\n"
-                    for _a, _e in sorted(_failed_by_acc.items()):
-                        _failed_lines += f"@{_a}: {_e}\n"
-                    if len(_failed_lines) > 3000:
-                        _failed_lines = _failed_lines[:3000] + "\n... (truncated)"
+                    _failed_lines = (
+                        f"\n\n❌ Failed posts ({len(_failed_items)} across "
+                        f"{len(_failed_by_acc)} accounts):\n"
+                    )
+                    for _acc in sorted(_failed_by_acc.keys()):
+                        _posts = _failed_by_acc[_acc]
+                        _failed_lines += f"\n@{_acc} ({len(_posts)}):\n"
+                        for _p in _posts:
+                            _time_str = ""
+                            try:
+                                _sa = _p.get("scheduled_at", "")
+                                if _sa:
+                                    from datetime import datetime as _dt_mod
+                                    _parsed = _dt_mod.fromisoformat(_sa)
+                                    _time_str = _parsed.strftime("%H:%M")
+                            except Exception:
+                                _time_str = "?"
+                            _err = (_p.get("error") or "unknown")[:200]
+                            _failed_lines += f"  p{_p.get('post_num','?')} @ {_time_str} — {_err}\n"
+                    if len(_failed_lines) > 3500:
+                        _failed_lines = _failed_lines[:3500] + "\n... (truncated)"
+                _total = summary.get('posted', 0) + summary.get('failed', 0)
+                _success_pct = int((summary.get('posted', 0) / _total) * 100) if _total > 0 else 0
                 await app.bot.send_message(
                     admin_id,
                     f"🏁 Day complete!\n"
-                    f"Posted: {summary.get('posted', 0)}\n"
-                    f"Failed: {summary.get('failed', 0)}"
+                    f"Posted: {summary.get('posted', 0)} / Failed: {summary.get('failed', 0)} "
+                    f"({_success_pct}% success)"
                     f"{_failed_lines}"
                 )
             except Exception:
