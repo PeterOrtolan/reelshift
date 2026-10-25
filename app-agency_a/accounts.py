@@ -34,6 +34,16 @@ def _validate(cfg):
     if not isinstance(cfg["share_to_feed"], bool):
         raise ValueError("share_to_feed must be true or false")
 
+    # Per-account PPA override (optional). When set, this account posts N times
+    # per day instead of the deployment's default N (loop_state.json).
+    # Falls back to deployment N when not set. Valid range: 1..25.
+    # Set to null to clear the override.
+    if "ppa" in cfg:
+        if cfg["ppa"] is None:
+            cfg.pop("ppa")
+        elif not isinstance(cfg["ppa"], int) or cfg["ppa"] < 1 or cfg["ppa"] > 25:
+            raise ValueError("ppa must be an integer in 1..25 range (or null to clear)")
+
     if "ig_access_token" in cfg:
         if not isinstance(cfg["ig_access_token"], str) or not cfg["ig_access_token"].strip():
             raise ValueError("ig_access_token must be a non-empty string")
@@ -47,7 +57,7 @@ def _validate(cfg):
         else:
             cfg["proxy_url"] = cfg["proxy_url"].strip()
 
-    allowed = {"model_name", "ig_user_id", "share_to_feed", "ig_access_token", "proxy_url"}
+    allowed = {"model_name", "ig_user_id", "share_to_feed", "ppa", "ig_access_token", "proxy_url"}
     return {k: cfg[k] for k in allowed if k in cfg}
 
 
@@ -70,6 +80,17 @@ def add_account(json_text):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
 
+    return cfg
+
+
+def save_account(cfg):
+    """Update an existing account's config file. Used by /igsetppa to override fields."""
+    cfg = _validate(cfg)
+    path = _account_path(cfg["model_name"])
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Account '{cfg['model_name']}' not found")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
     return cfg
 
 

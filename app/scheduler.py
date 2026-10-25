@@ -195,47 +195,88 @@ def assign_post_times_even(
     account_min_offset_min=0,
 ):
     """
-    Distribute num_posts posts per account evenly across 24 hours,
+    Distribute posts per account evenly across 24 hours,
     starting from start_at (defaults to now in tz).
+
+    num_posts can be:
+      - int: uniform posts-per-account (legacy behavior; 24/N hours apart per account)
+      - list[int]: per-account ppa override (length must equal len(accounts));
+                   each account spaced at 24/account_ppa hours apart
 
     Each account gets a random constant offset (0-60min by default) added
     to every slot time so 30 accounts don't fire at the same second.
 
-    Returns dict: {post_num (1..N): {model_name: datetime}}
-    (matches the shape returned by assign_post_times)
+    Returns dict: {post_num (1..max_ppa): {model_name: datetime}}
+    Accounts with smaller ppa won't have entries at higher post_nums.
     """
-    if num_posts < 1:
-        raise ValueError("num_posts must be >= 1")
+    # Normalize num_posts to a per-account list
+    if isinstance(num_posts, int):
+        num_posts_list = [num_posts] * len(accounts)
+    elif isinstance(num_posts, list):
+        if len(num_posts) != len(accounts):
+            raise ValueError(f"num_posts list length {len(num_posts)} != accounts {len(accounts)}")
+        num_posts_list = num_posts
+    else:
+        raise TypeError(f"num_posts must be int or list, got {type(num_posts).__name__}")
+
+    max_ppa = max(num_posts_list) if num_posts_list else 0
+    if max_ppa < 1:
+        raise ValueError("max num_posts must be >= 1")
 
     if start_at is None:
         start_at = dt.datetime.now(tz)
     elif start_at.tzinfo is None:
         start_at = start_at.replace(tzinfo=tz)
 
-    slot_spacing = dt.timedelta(hours=24) / num_posts
-
-    # Each account gets its own constant offset, kept the same across all slots
+    # Each account gets its own constant offset (0-60min)
     account_offsets = {}
-    for acc in accounts:
+    account_ppa_map = {}
+    for acc, ppa in zip(accounts, num_posts_list):
         name = acc["model_name"]
         offset_min = random.randint(account_min_offset_min, account_max_offset_min)
         account_offsets[name] = dt.timedelta(minutes=offset_min)
+        account_ppa_map[name] = ppa
+
+    # Per-account spacing: 24/ppa hours apart
+    account_spacing = {
+        name: dt.timedelta(hours=24) / max(ppa, 1)
+        for name, ppa in account_ppa_map.items()
+    }
 
     result = {}
-    for post_num in range(1, num_posts + 1):
-        base = start_at + slot_spacing * (post_num - 1)
-        result[post_num] = {
-            name: base + off for name, off in account_offsets.items()
-        }
+    for post_num in range(1, max_ppa + 1):
+        result[post_num] = {}
+        for name, ppa in account_ppa_map.items():
+            if post_num > ppa:
+                continue
+            base = start_at + account_spacing[name] * (post_num - 1)
+            result[post_num][name] = base + account_offsets[name]
     return result
 
 # ---------- queue building ----------
 
 def build_queue(accounts, num_videos, ppa):
+    """Build queue of (account, post_num, video_idx) items.
+
+    ppa can be:
+      - int: uniform posts-per-account (legacy behavior)
+      - list[int]: per-account ppa override (length must equal len(accounts))
+    """
+    num_accounts = len(accounts)
+    if isinstance(ppa, int):
+        ppa_list = [ppa] * num_accounts
+    elif isinstance(ppa, list):
+        if len(ppa) != num_accounts:
+            raise ValueError(f"ppa list length {len(ppa)} != num_accounts {num_accounts}")
+        ppa_list = ppa
+    else:
+        raise TypeError(f"ppa must be int or list, got {type(ppa).__name__}")
+
     queue = []
+    running_offset = 0
     for account_idx, acc in enumerate(accounts):
-        for post_num in range(1, ppa + 1):
-            video_idx = (account_idx * ppa + post_num - 1) % num_videos
+        for post_num in range(1, ppa_list[account_idx] + 1):
+            video_idx = (running_offset + post_num - 1) % num_videos
             queue.append({
                 "account": acc["model_name"],
                 "ig_user_id": acc["ig_user_id"],

@@ -49,9 +49,24 @@ def clear_sources():
 
 
 def assign_videos(num_accounts, num_videos, ppa):
+    """Assign source videos to (account, post_num) pairs.
+
+    ppa can be:
+      - int: uniform posts-per-account (legacy behavior)
+      - list[int]: per-account ppa override (length must equal num_accounts)
+    """
+    if isinstance(ppa, int):
+        ppa_list = [ppa] * num_accounts
+    elif isinstance(ppa, list):
+        if len(ppa) != num_accounts:
+            raise ValueError(f"ppa list length {len(ppa)} != num_accounts {num_accounts}")
+        ppa_list = ppa
+    else:
+        raise TypeError(f"ppa must be int or list, got {type(ppa).__name__}")
+
     assignments = []
     for account_idx in range(num_accounts):
-        for post_num in range(1, ppa + 1):
+        for post_num in range(1, ppa_list[account_idx] + 1):
             video_idx = (account_idx + post_num - 1) % num_videos
             assignments.append((account_idx, post_num, video_idx))
     return assignments

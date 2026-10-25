@@ -605,10 +605,18 @@ async def cmd_igcampaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # each account needs UNIQUE source videos to avoid IG duplicate detection.
     # If SKIP_VARIANTS=0, ffmpeg makes each variant unique — shared videos are fine.
     _ppa_for_pull = igcampaign_n if igcampaign_n else len(bot_cfg.get("windows", []))
+    # Per-account PPA override: accounts with `ppa` field in their config
+    # override the deployment default. Pull count uses sum of per-account ppa.
+    _accounts_list_for_ppa = accounts_mod.list_accounts()
+    _per_account_ppa = [(a.get("ppa") or _ppa_for_pull) for a in _accounts_list_for_ppa]
+    _has_ppa_overrides = any(a.get("ppa") for a in _accounts_list_for_ppa)
     if _ppa_for_pull and (os.getenv("SKIP_VARIANTS") == "1" or os.getenv("UNIQUE_CONTENT_PER_ACCOUNT") == "1"):
-        _num_accs_pull = len(accounts_mod.list_accounts())
-        videos_to_pull = _num_accs_pull * _ppa_for_pull
-        log.info(f"SKIP_VARIANTS=1: pulling {videos_to_pull} videos ({_num_accs_pull} accounts x {_ppa_for_pull} posts — unique content per account)")
+        _num_accs_pull = len(_accounts_list_for_ppa)
+        videos_to_pull = sum(_per_account_ppa)
+        if _has_ppa_overrides:
+            log.info(f"per-account ppa: pulling {videos_to_pull} videos ({_num_accs_pull} accounts, ppa={_per_account_ppa})")
+        else:
+            log.info(f"SKIP_VARIANTS=1: pulling {videos_to_pull} videos ({_num_accs_pull} accounts x {_ppa_for_pull} posts — unique content per account)")
     else:
         videos_to_pull = igcampaign_n if igcampaign_n else 3
     pulled_count = 0
@@ -775,9 +783,9 @@ async def cmd_igcampaigngo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # NEW: /igcampaign N override — variant count matches scheduled slots
     igcampaign_n_override = context.user_data.get("igcampaign_n")
     if igcampaign_n_override:
-        ppa = igcampaign_n_override
+        default_ppa = igcampaign_n_override
     else:
-        ppa = len(bot_cfg.get("windows", []))
+        default_ppa = len(bot_cfg.get("windows", []))
 
     if not sources:
         await update.message.reply_text("❌ No videos collected. /igcampaign first.")
@@ -785,9 +793,19 @@ async def cmd_igcampaigngo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not accs:
         await update.message.reply_text("❌ No accounts. /igadd first.")
         return
-    if ppa < 1:
+    if default_ppa < 1:
         await update.message.reply_text("❌ No windows configured in bot.json.")
         return
+
+    # Per-account PPA override: if any account has `ppa` field, pass a list
+    # to scheduler.build_queue; otherwise pass int (legacy path).
+    _per_account_ppa_list = [acc.get("ppa") for acc in accs]
+    if any(_per_account_ppa_list):
+        ppa = [(p or default_ppa) for p in _per_account_ppa_list]
+        ppa_summary = f"per-account (max={max(ppa)}, default={default_ppa})"
+    else:
+        ppa = default_ppa
+        ppa_summary = str(default_ppa)
 
     state = sched_mod.load_state() or {}
     if state.get("queue"):
@@ -802,7 +820,7 @@ async def cmd_igcampaigngo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     state = {
         "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "ppa": ppa,
+        "ppa": ppa if isinstance(ppa, int) else default_ppa,
         "sources": sources,
         "queue": queue,
         "schedule_set": False,
@@ -813,7 +831,7 @@ async def cmd_igcampaigngo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"⚙️ *Pre-processing {total} unique variants...*\n\n"
         f"Videos: *{len(sources)}*\n"
         f"Accounts: *{len(accs)}*\n"
-        f"Posts per account: *{ppa}*\n\n"
+        f"Posts per account: *{ppa_summary}*\n\n"
         f"I'll notify you as variants are processed.",
         
     )
@@ -982,8 +1000,16 @@ async def _auto_schedule_even24(app, chat_id, num_posts: int):
     start_at = _dt.datetime.now(tz)
 
     accounts_list = accounts_mod.list_accounts()
+    # Per-account PPA override: if any account has `ppa` field, pass a list
+    # to assign_post_times_even so each account spaces its own posts at
+    # 24/account_ppa hours apart. Otherwise pass int (legacy behavior).
+    _per_account = [acc.get("ppa") for acc in accounts_list]
+    if any(_per_account):
+        num_posts_for_schedule = [(p or num_posts) for p in _per_account]
+    else:
+        num_posts_for_schedule = num_posts
     times_by_post = sched_mod.assign_post_times_even(
-        accounts_list, num_posts=num_posts, tz=tz, start_at=start_at,
+        accounts_list, num_posts=num_posts_for_schedule, tz=tz, start_at=start_at,
     )
 
     scheduler_inst = app.bot_data["sched"]
@@ -1420,6 +1446,78 @@ async def cmd_iglogintokens(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"- @{t.get('username','?')} (uid `{t.get('user_id','?')}`), exp {t.get('expires_at','?')[:10]}")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
+
+
+async def cmd_igsetppa(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Set per-account PPA override. Usage: /igsetppa <account> <N>
+
+    Sets per-account posts-per-day override (1..25). Account must already
+    be added. Effective on next /igcampaign. Use 'default' or 0 to clear.
+    """
+    parts = (update.message.text or "").split()
+    if len(parts) != 3:
+        await update.message.reply_text(
+            "Usage: /igsetppa <account> <N>\n\n"
+            "Sets per-account posts-per-day override (1..25).\n"
+            "Account must already be added via /igadd or /igconnect.\n"
+            "Use N=0 or 'default' to clear the override (fall back to deployment N)."
+        )
+        return
+    name, n_str = parts[1].strip(), parts[2].strip().lower()
+
+    acc = accounts_mod.get_account(name)
+    if not acc:
+        await update.message.reply_text(f"❌ Account '{name}' not found. Use /iglist or /igaccounts to see accounts.")
+        return
+
+    if n_str in ("0", "default", "clear", "none", "off"):
+        new_ppa = None
+    else:
+        try:
+            new_ppa = int(n_str)
+        except ValueError:
+            await update.message.reply_text(f"❌ Bad N: {n_str!r}. Must be integer 1..25 or 'default'.")
+            return
+        if new_ppa < 1 or new_ppa > 25:
+            await update.message.reply_text(f"❌ N must be 1..25, got {new_ppa}")
+            return
+
+    if new_ppa is None:
+        acc.pop("ppa", None)
+    else:
+        acc["ppa"] = new_ppa
+
+    try:
+        accounts_mod.save_account(acc)
+    except Exception as e:
+        await update.message.reply_text(f"❌ Save failed: {e}")
+        return
+
+    msg_n = new_ppa if new_ppa else "default (deployment N)"
+    await update.message.reply_text(
+        f"✅ @{acc['model_name']} ppa override set to {msg_n}.\n"
+        f"Effective on next /igcampaign."
+    )
+
+
+async def cmd_igshowppa(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show per-account PPA overrides + the deployment default."""
+    accs = accounts_mod.list_accounts()
+    loop_state = sched_mod.load_state() or {}
+    default_n = loop_state.get("N", "?")
+
+    lines = [f"Deployment default N: *{default_n}*", "", "Per-account overrides:"]
+    any_override = False
+    for acc in accs:
+        name = acc["model_name"]
+        ppa = acc.get("ppa")
+        if ppa is not None:
+            lines.append(f"  @{name}: *{ppa}*")
+            any_override = True
+    if not any_override:
+        lines.append("  (none — all accounts use deployment default)")
+
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
 async def cmd_igsetproxy(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2900,6 +2998,8 @@ def build_application(bot_config):
     app.add_handler(CommandHandler("igsetproxy", cmd_igsetproxy))
     app.add_handler(CommandHandler("igclearproxy", cmd_igclearproxy))
     app.add_handler(CommandHandler("igproxies", cmd_igproxies))
+    app.add_handler(CommandHandler("igsetppa", cmd_igsetppa))
+    app.add_handler(CommandHandler("igshowppa", cmd_igshowppa))
     app.add_handler(CommandHandler("postnowigtest", cmd_postnowigtest))
     app.add_handler(CommandHandler("igrefresh", cmd_igrefresh))
     app.add_handler(CommandHandler("igcampaigngo", cmd_igcampaigngo))
