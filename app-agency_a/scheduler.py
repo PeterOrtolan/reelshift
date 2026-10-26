@@ -237,11 +237,17 @@ def assign_post_times_even(
         account_offsets[name] = dt.timedelta(minutes=offset_min)
         account_ppa_map[name] = ppa
 
-    # Per-account spacing: 24/ppa hours apart
-    account_spacing = {
-        name: dt.timedelta(hours=24) / max(ppa, 1)
-        for name, ppa in account_ppa_map.items()
-    }
+    # Per-account spacing (Option C): 24/(N-1) hours apart for N>1.
+    # Makes the round span the full 24h: first post at hour 0, last post at hour 24.
+    # Synchronizes rounds across accounts with different ppa values — they all
+    # finish at hour 24, so the next round starts immediately with no idle gap.
+    # For N=1, single post at hour 0 (spacing irrelevant, only 1 post).
+    account_spacing = {}
+    for name, ppa in account_ppa_map.items():
+        if ppa <= 1:
+            account_spacing[name] = dt.timedelta(hours=24)  # placeholder; only 1 post
+        else:
+            account_spacing[name] = dt.timedelta(hours=24) / (ppa - 1)
 
     result = {}
     for post_num in range(1, max_ppa + 1):
@@ -249,6 +255,8 @@ def assign_post_times_even(
         for name, ppa in account_ppa_map.items():
             if post_num > ppa:
                 continue
+            # For N=1: post_num=1, (post_num-1)=0, base=start_at (single post at hour 0)
+            # For N>1: post_num=1 -> hour 0; post_num=N -> hour (N-1)*24/(N-1) = 24
             base = start_at + account_spacing[name] * (post_num - 1)
             result[post_num][name] = base + account_offsets[name]
     return result
