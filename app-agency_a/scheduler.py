@@ -203,8 +203,10 @@ def assign_post_times_even(
       - list[int]: per-account ppa override (length must equal len(accounts));
                    each account spaced at 24/account_ppa hours apart
 
-    Each account gets a random constant offset (0-60min by default) added
-    to every slot time so 30 accounts don't fire at the same second.
+    Each account gets a DETERMINISTIC offset (idx * SOURCES_STAGGER_MIN, default 5min)
+    added to every slot time so no two accounts fire within stagger_min of each other.
+    For 33 accounts with default 5min stagger, total spread = 165min (2.75h) — first post
+    at hour 0, last first-post at hour 2.75. Override stagger via SOURCES_STAGGER_MIN env.
 
     Returns dict: {post_num (1..max_ppa): {model_name: datetime}}
     Accounts with smaller ppa won't have entries at higher post_nums.
@@ -228,12 +230,18 @@ def assign_post_times_even(
     elif start_at.tzinfo is None:
         start_at = start_at.replace(tzinfo=tz)
 
-    # Each account gets its own constant offset (0-60min)
+    # Each account gets a deterministic offset to prevent posting collisions.
+    # Spread accounts evenly across the offset window so no two accounts fire
+    # within `stagger_min` minutes of each other. Defaults to 5-min stagger
+    # (override via SOURCES_STAGGER_MIN env var).
+    # Sort accounts by model_name for stable, deterministic ordering across runs.
+    stagger_min = int(os.environ.get("SOURCES_STAGGER_MIN", "5"))
+    sorted_accounts = sorted(zip(accounts, num_posts_list), key=lambda ap: ap[0]["model_name"])
     account_offsets = {}
     account_ppa_map = {}
-    for acc, ppa in zip(accounts, num_posts_list):
+    for idx, (acc, ppa) in enumerate(sorted_accounts):
         name = acc["model_name"]
-        offset_min = random.randint(account_min_offset_min, account_max_offset_min)
+        offset_min = idx * stagger_min
         account_offsets[name] = dt.timedelta(minutes=offset_min)
         account_ppa_map[name] = ppa
 

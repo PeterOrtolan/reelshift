@@ -1037,9 +1037,12 @@ async def _auto_schedule_even24(app, chat_id, num_posts: int):
     state["schedule_mode"] = "even24"
     sched_mod.save_state(state)
 
+    _stagger = os.environ.get("SOURCES_STAGGER_MIN", "5")
+    _num_accs_sched = len(accounts_list)
     msg = f"✅ *Even-24h scheduled!*\n"
     msg += f"\nPosts per account: {num_posts}"
-    msg += f"\nSpacing: {24/num_posts:.2f}h per account"
+    msg += f"\nSpacing: {24/max(num_posts,1):.2f}h per account (Option C: spans full 24h)"
+    msg += f"\nStagger: {_stagger}min between accounts ({_num_accs_sched} accounts → {_num_accs_sched * int(_stagger)}min total spread)"
     msg += f"\nQueue items scheduled: {scheduled_count}"
     if earliest and latest:
         msg += f"\n\nFirst post: {earliest.strftime('%H:%M %Z')}"
