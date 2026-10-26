@@ -307,6 +307,7 @@ def build_queue(accounts, num_videos, ppa):
                 "caption": None,
                 "error": None,
             })
+        running_offset += ppa_list[account_idx]
     return queue
 
 
