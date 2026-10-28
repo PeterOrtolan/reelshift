@@ -2719,22 +2719,22 @@ async def cmd_dashboard_insights_multi(update, context):
                 total[k] += s.get(k, 0)
         lines.append(f"🟢 <b>{label}</b>")
         lines.append(f"  📬 {s['posts_today']} today · {s['post_count']} in {days}d · {s['account_count']} accounts")
-        lines.append(f"  ❤️ {s['total_likes']} likes · 💬 {s['total_comments']} comments")
-        if s.get("total_views") or s.get("posts_with_views"):
-            avg_v = s.get('avg_views', 0)
-            max_v = s.get('max_views', 0)
-            min_v = s.get('min_views', 0)
-            pwv = s.get('posts_with_views', 0)
-            lines.append(f"  👁 {s['total_views']:,} views (avg {avg_v:,} · max {max_v:,} · min {min_v:,} · {pwv}/{s['post_count']} w/ views)")
+        lines.append(f"  ❤️ {s['total_likes']:,} likes · 💬 {s['total_comments']:,} comments")
+        # Always display views line (even when 0) so the user sees the format is in place
+        avg_v = s.get('avg_views', 0)
+        max_v = s.get('max_views', 0)
+        min_v = s.get('min_views', 0)
+        pwv = s.get('posts_with_views', 0)
+        lines.append(f"  👁 {s['total_views']:,} views (avg {avg_v:,} · max {max_v:,} · min {min_v:,} · {pwv}/{s['post_count']} w/ views)")
         lines.append("")
     lines.append("━" * 28)
     lines.append(f"<b>COMBINED</b>")
     lines.append(f"  📬 {total['posts_today']} today · {total['post_count']} in {days}d")
     lines.append(f"  ❤️ {total['total_likes']:,} likes · 💬 {total['total_comments']:,} comments")
-    if total['total_views'] or total['posts_with_views']:
-        avg_combined = (total['total_views'] // total['posts_with_views']) if total['posts_with_views'] else 0
-        min_combined = total['min_views'] if total['min_views'] is not None else 0
-        lines.append(f"  👁 {total['total_views']:,} views (avg {avg_combined:,} · max {total['max_views']:,} · min {min_combined:,} · {total['posts_with_views']} w/ views)")
+    # Always display combined views line (even when 0)
+    avg_combined = (total['total_views'] // total['posts_with_views']) if total['posts_with_views'] else 0
+    min_combined = total['min_views'] if total['min_views'] is not None else 0
+    lines.append(f"  👁 {total['total_views']:,} views (avg {avg_combined:,} · max {total['max_views']:,} · min {min_combined:,} · {total['posts_with_views']} w/ views)")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 

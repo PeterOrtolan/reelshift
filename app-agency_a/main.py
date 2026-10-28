@@ -109,7 +109,7 @@ async def run_bot():
     # Handles the case where _run_variant_generation was killed mid-run
     # (e.g., container recreated for env var update).
     try:
-        _pending_gen = sum(1 for it in state.get("queue", [])
+        _pending_gen = sum(1 for it in (state.get("queue", []) if state else [])
                            if it.get("status") == "pending")
         if _pending_gen > 0:
             log.info(f"Found {_pending_gen} pending items — resuming variant generation in 15s")
@@ -132,6 +132,39 @@ async def run_bot():
                 )
     except Exception as e:
         log.warning(f"Resume variant gen check failed: {e}")
+
+    # Re-schedule any variant_ready items that never got scheduled (e.g., container
+    # restarted between variant gen completion and _auto_schedule_even24 firing).
+    # Without this, items stay in variant_ready status forever and the queue never
+    # drains, so the auto-loop never fires the next iteration.
+    try:
+        _variant_ready_count = sum(1 for it in (state.get("queue", []) if state else [])
+                                   if it.get("status") == "variant_ready")
+        if _variant_ready_count > 0:
+            log.info(f"Found {_variant_ready_count} variant_ready items — calling _auto_schedule_even24 in 15s")
+            _ls_vr = loop_mod.get_state()
+            _chat_id_vr = _ls_vr.get("chat_id") if _ls_vr else None
+            _loop_n_vr = _ls_vr.get("N") if _ls_vr else None
+            if _loop_n_vr:
+                app.bot_data["igcampaign_n"] = _loop_n_vr
+            if not _chat_id_vr:
+                _chat_id_vr = cfg.get("allowed_telegram_user_ids", [8710485277])[0]
+            _n_for_schedule = _loop_n_vr or 4
+            async def _resume_variant_ready():
+                try:
+                    from bot_worker import _auto_schedule_even24
+                    await _auto_schedule_even24(app, _chat_id_vr, _n_for_schedule)
+                except Exception as e_vr:
+                    log.warning(f"variant_ready resume failed: {e_vr}")
+            sched.scheduler.add_job(
+                _resume_variant_ready,
+                trigger="date",
+                run_date=datetime.now() + timedelta(seconds=15),
+                id="resume_variant_ready",
+                replace_existing=True,
+            )
+    except Exception as e:
+        log.warning(f"variant_ready resume check failed: {e}")
 
     # Auto-resume the loop on startup if it was active but the queue is
     # fully drained (or no queue exists at all).

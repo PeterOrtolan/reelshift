@@ -172,9 +172,18 @@ def refresh_account(ig_user_id: str, username: str, token: str, with_views: bool
 def refresh_all(accounts, default_token, with_views_fn=None):
     """Refresh insights for all accounts. Returns total upsert count.
     IG Login accounts use per-account token + graph.instagram.com;
-    FB Login accounts use default_token + graph.facebook.com."""
+    FB Login accounts use default_token + graph.facebook.com.
+
+    If INSIGHTS_FETCH_VIEWS env var is set (1/true/yes/on), auto-enables
+    views fetching via fetch_media_views() — one extra API call per post.
+    Caller can still override via with_views_fn (called per token).
+    """
     import json
     total = 0
+    # Auto-enable views fetching via env var (if caller didn't pass with_views_fn)
+    if with_views_fn is None:
+        if os.environ.get("INSIGHTS_FETCH_VIEWS", "0").strip().lower() in ("1", "true", "yes", "on"):
+            with_views_fn = lambda token: True
     # Load per-account IG Login tokens (keyed by ig_user_id)
     iglogin_path = os.path.join(DATA_DIR, "state", "iglogin_tokens.json")
     iglogin = {}
@@ -197,7 +206,7 @@ def refresh_all(accounts, default_token, with_views_fn=None):
         try:
             n = refresh_account(acc["ig_user_id"], acc["model_name"], token, with_views=wv, base_url=base)
             total += n
-            log.info(f"Refreshed {n} posts for @{acc['model_name']}")
+            log.info(f"Refreshed {n} posts for @{acc['model_name']}" + (" (with views)" if wv else ""))
         except Exception as e:
             log.error(f"Refresh failed for @{acc.get('model_name','?')}: {e}")
     return total
