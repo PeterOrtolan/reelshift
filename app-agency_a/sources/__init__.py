@@ -52,6 +52,10 @@ from .pool import (
     get_source_config,
     parse_source_url,
     pull_pool,
+    get_last_pull_meta,
+    is_fallback_notified,
+    mark_fallback_notified,
+    clear_fallback_notified,
     set_source_config,
 )
 

@@ -2604,10 +2604,21 @@ def _read_queue_summary(path):
 
 
 def _read_insights_summary(path, days=7):
-    """Read insights.db for last N days summary."""
+    """Read insights.db for last N days summary (including views stats)."""
     import sqlite3
     dbpath = os.path.join(path, "state", "insights.db")
-    out = {"post_count": 0, "account_count": 0, "total_likes": 0, "total_comments": 0, "total_views": 0, "posts_today": 0}
+    out = {
+        "post_count": 0,
+        "account_count": 0,
+        "total_likes": 0,
+        "total_comments": 0,
+        "total_views": 0,
+        "posts_today": 0,
+        "posts_with_views": 0,   # NEW — count of posts where views IS NOT NULL
+        "avg_views": 0,          # NEW — avg views per post-with-views
+        "max_views": 0,           # NEW — highest views
+        "min_views": 0,           # NEW — lowest views (excluding NULL)
+    }
     if not os.path.exists(dbpath):
         return out
     try:
@@ -2615,8 +2626,16 @@ def _read_insights_summary(path, days=7):
         conn = sqlite3.connect(f"file:{dbpath}?mode=ro", uri=True)
         cutoff = (_dt.utcnow() - _td(days=days)).isoformat()
         row = conn.execute(
-            "SELECT COUNT(*), COUNT(DISTINCT username), COALESCE(SUM(like_count),0), "
-            "COALESCE(SUM(comments_count),0), COALESCE(SUM(views),0) "
+            "SELECT "
+            "  COUNT(*), "
+            "  COUNT(DISTINCT username), "
+            "  COALESCE(SUM(like_count),0), "
+            "  COALESCE(SUM(comments_count),0), "
+            "  COALESCE(SUM(views),0), "
+            "  COUNT(views), "                          # posts_with_views (non-null)
+            "  COALESCE(CAST(AVG(views) AS INTEGER),0), " # avg_views
+            "  COALESCE(MAX(views),0), "                  # max_views
+            "  COALESCE(MIN(views),0) "                   # min_views (only non-null counted)
             "FROM posts WHERE timestamp > ?",
             (cutoff,)
         ).fetchone()
@@ -2632,6 +2651,10 @@ def _read_insights_summary(path, days=7):
             "total_comments": row[3] or 0,
             "total_views": row[4] or 0,
             "posts_today": today_row[0] or 0 if today_row else 0,
+            "posts_with_views": row[5] or 0,
+            "avg_views": row[6] or 0,
+            "max_views": row[7] or 0,
+            "min_views": row[8] or 0,
         })
     except Exception:
         pass
@@ -2676,19 +2699,42 @@ async def cmd_dashboard_insights_multi(update, context):
     args = update.message.text.partition(" ")[2].strip().split()
     days = int(args[0]) if args and args[0].isdigit() else 7
     lines = [f"📊 <b>Insights (last {days}d)</b>", ""]
-    total = {"post_count": 0, "total_likes": 0, "total_comments": 0, "total_views": 0, "posts_today": 0, "account_count": 0}
+    # Combined totals (including new views stats)
+    total = {
+        "post_count": 0, "total_likes": 0, "total_comments": 0,
+        "total_views": 0, "posts_today": 0, "account_count": 0,
+        "posts_with_views": 0, "max_views": 0, "min_views": None,
+    }
     for label, path in _extra_deployments():
         s = _read_insights_summary(path, days=days)
         for k in total:
-            total[k] += s.get(k, 0)
+            if k == "min_views":
+                # min: skip 0 (no views data) — only consider non-zero
+                sv = s.get(k, 0)
+                if sv > 0:
+                    total[k] = sv if total[k] is None else min(total[k], sv)
+            elif k == "max_views":
+                total[k] = max(total[k], s.get(k, 0))
+            else:
+                total[k] += s.get(k, 0)
         lines.append(f"🟢 <b>{label}</b>")
-        lines.append(f"  📬 {s['posts_today']} today · {s['post_count']} in {days}d")
+        lines.append(f"  📬 {s['posts_today']} today · {s['post_count']} in {days}d · {s['account_count']} accounts")
         lines.append(f"  ❤️ {s['total_likes']} likes · 💬 {s['total_comments']} comments")
-        if s.get("total_views"):
-            lines.append(f"  👀 {s['total_views']} views")
+        if s.get("total_views") or s.get("posts_with_views"):
+            avg_v = s.get('avg_views', 0)
+            max_v = s.get('max_views', 0)
+            min_v = s.get('min_views', 0)
+            pwv = s.get('posts_with_views', 0)
+            lines.append(f"  👁 {s['total_views']:,} views (avg {avg_v:,} · max {max_v:,} · min {min_v:,} · {pwv}/{s['post_count']} w/ views)")
         lines.append("")
-    lines.append("━" * 14)
-    lines.append(f"<b>COMBINED:</b> 📬 {total['posts_today']} today · ❤️ {total['total_likes']} · 💬 {total['total_comments']}")
+    lines.append("━" * 28)
+    lines.append(f"<b>COMBINED</b>")
+    lines.append(f"  📬 {total['posts_today']} today · {total['post_count']} in {days}d")
+    lines.append(f"  ❤️ {total['total_likes']:,} likes · 💬 {total['total_comments']:,} comments")
+    if total['total_views'] or total['posts_with_views']:
+        avg_combined = (total['total_views'] // total['posts_with_views']) if total['posts_with_views'] else 0
+        min_combined = total['min_views'] if total['min_views'] is not None else 0
+        lines.append(f"  👁 {total['total_views']:,} views (avg {avg_combined:,} · max {total['max_views']:,} · min {min_combined:,} · {total['posts_with_views']} w/ views)")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 

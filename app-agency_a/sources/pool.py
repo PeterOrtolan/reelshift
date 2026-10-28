@@ -76,6 +76,49 @@ def clear_source_config() -> bool:
     return False
 
 
+# ---- Cutoff-date fallback: pull meta + notification flag ----
+# Synced from base app/sources/pool.py to fix `module 'sources' has no attribute 'get_last_pull_meta'`
+# AttributeError that fired on every cmd_igcampaign in this fork.
+
+_PULL_META_PATH = Path("/data/state/last_pull_meta.json")
+_FALLBACK_FLAG_PATH = Path("/data/state/fallback_notified.json")
+
+
+def _write_pull_meta(meta: dict) -> None:
+    try:
+        _PULL_META_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _PULL_META_PATH.write_text(json.dumps(meta))
+    except OSError:
+        log.exception("pool: failed to write pull meta")
+
+
+def get_last_pull_meta() -> dict:
+    try:
+        return json.loads(_PULL_META_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def is_fallback_notified() -> bool:
+    return _FALLBACK_FLAG_PATH.exists()
+
+
+def mark_fallback_notified() -> None:
+    try:
+        _FALLBACK_FLAG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _FALLBACK_FLAG_PATH.write_text(json.dumps({"at": int(time.time())}))
+    except OSError:
+        log.exception("pool: failed to write fallback flag")
+
+
+def clear_fallback_notified() -> bool:
+    try:
+        _FALLBACK_FLAG_PATH.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
 # ---- URL parsing ----
 
 def parse_source_url(raw: str) -> tuple[str, str]:
