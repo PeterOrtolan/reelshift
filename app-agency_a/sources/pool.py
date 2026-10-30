@@ -76,6 +76,42 @@ def clear_source_config() -> bool:
     return False
 
 
+def advance_to_next_source() -> bool:
+    """Multi-source rotation: if source_config.json has folder_refs (list of URLs),
+    advance to the next source URL. Returns True if switched, False if no more
+    sources available (or single-source mode).
+
+    Updates folder_ref to the next URL + increments current_source_idx.
+    Caller should clear sources.db after this to force fresh pull from new source.
+    """
+    cfg = get_source_config()
+    if not cfg:
+        return False
+
+    folder_refs = cfg.get("folder_refs")
+    if not folder_refs or len(folder_refs) <= 1:
+        return False  # single-source mode, no rotation
+
+    current_idx = cfg.get("current_source_idx", 0)
+    if current_idx >= len(folder_refs) - 1:
+        return False  # already at last source, no more to switch to
+
+    # Advance to next source
+    new_idx = current_idx + 1
+    new_ref = folder_refs[new_idx]
+
+    # Update config: new folder_ref + new current_source_idx + preserve folder_refs
+    cfg["folder_ref"] = new_ref
+    cfg["current_source_idx"] = new_idx
+    _CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with _CONFIG_PATH.open("w") as fh:
+        json.dump(cfg, fh, indent=2)
+
+    log.info("SOURCE_ROTATION: advanced from source #%d to #%d (%d total)",
+             current_idx, new_idx, len(folder_refs))
+    return True
+
+
 # ---- Cutoff-date fallback: pull meta + notification flag ----
 # Synced from base app/sources/pool.py to fix `module 'sources' has no attribute 'get_last_pull_meta'`
 # AttributeError that fired on every cmd_igcampaign in this fork.

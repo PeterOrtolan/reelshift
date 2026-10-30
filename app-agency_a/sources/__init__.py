@@ -57,6 +57,7 @@ from .pool import (
     mark_fallback_notified,
     clear_fallback_notified,
     set_source_config,
+    advance_to_next_source,
 )
 
 log = logging.getLogger(__name__)
