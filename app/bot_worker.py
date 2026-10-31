@@ -633,9 +633,9 @@ async def cmd_igcampaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         # FRESH_CONTENT_RESET: auto-reset + retry + notify when not enough content
         if len(_items) < videos_to_pull:
-            # Multi-source rotation: loop through ALL sources until one has enough content
-            # or all sources are exhausted. Then fall back to clearing + retry from current.
-            _max_rotations = 10  # safety limit
+            # Partial pull or empty — try rotating through sources to get the remaining
+            _remaining = videos_to_pull - len(_items)
+            _max_rotations = 10
             for _rot_attempt in range(_max_rotations):
                 _source_switched = False
                 try:
@@ -646,7 +646,7 @@ async def cmd_igcampaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         _cur_src_idx = _rot_cfg.get("current_source_idx", 0) if _rot_cfg else 0
                         try:
                             await update.effective_chat.send_message(
-                                f"\U0001f504 Source depleted \u2014 switched to source #{_cur_src_idx + 1} of {_total_srcs}"
+                                f"\U0001f504 Source #{_cur_src_idx} had {len(_items)} videos \u2014 need {_remaining} more. Switched to source #{_cur_src_idx + 1} of {_total_srcs}"
                             )
                         except Exception:
                             pass
@@ -654,16 +654,29 @@ async def cmd_igcampaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     log.exception("SOURCE_ROTATION: advance failed")
 
                 if not _source_switched:
-                    # No more sources to switch to — break out of loop
+                    # All sources exhausted — wrap back to source #0, clear sources.db, re-consume oldest
                     try:
-                        await update.effective_chat.send_message(
-                            f"\U0001f504 Not enough fresh content ({len(_items)}/{videos_to_pull}). Resetting tracking to restart from oldest..."
-                        )
+                        _rot_cfg = sources_mod.get_source_config()
+                        if _rot_cfg and _rot_cfg.get("folder_refs"):
+                            # Reset to source #0
+                            _rot_cfg["current_source_idx"] = 0
+                            _rot_cfg["folder_ref"] = _rot_cfg["folder_refs"][0]
+                            import json as _json_rot
+                            _cfg_path_rot = os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "source_config.json")
+                            with open(_cfg_path_rot, "w") as _fh_rot:
+                                _json_rot.dump(_rot_cfg, _fh_rot, indent=2)
+                            log.info("SOURCE_ROTATION: all sources exhausted, wrapped back to source #0")
+                            try:
+                                await update.effective_chat.send_message(
+                                    f"\U0001f504 All sources exhausted \u2014 wrapping back to source #1 (re-consuming oldest content)"
+                                )
+                            except Exception:
+                                pass
                     except Exception:
-                        pass
+                        log.exception("SOURCE_ROTATION: wrap-back failed")
                     break
 
-                # Clear sources.db + retry pull from new source
+                # Clear sources.db + pull remaining from new source
                 import sqlite3 as _sq3
                 _sdb = os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "sources.db")
                 if os.path.exists(_sdb):
@@ -671,23 +684,29 @@ async def cmd_igcampaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     _db.execute("DELETE FROM source_items")
                     _db.commit()
                     _db.close()
-                    log.info("FRESH_CONTENT_RESET: cleared sources.db, retrying after source rotation (attempt %d)" % (_rot_attempt + 1))
-                _items = await asyncio.to_thread(sources_mod.pull_pool, videos_to_pull)
+                    log.info("FRESH_CONTENT_RESET: cleared sources.db, pulling %d more from new source (attempt %d)" % (_remaining, _rot_attempt + 1))
+                _more_items = await asyncio.to_thread(sources_mod.pull_pool, _remaining)
+                _items = _items + _more_items
+                _remaining = videos_to_pull - len(_items)
 
-                if len(_items) >= videos_to_pull:
-                    break  # got enough content from this source
+                if _remaining <= 0:
+                    break  # got enough
 
-            # If still not enough after all rotations, do final clear + retry from current source
+            # Final notification
             if len(_items) < videos_to_pull:
-                import sqlite3 as _sq3
-                _sdb = os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "sources.db")
-                if os.path.exists(_sdb):
-                    _db = _sq3.connect(_sdb)
-                    _db.execute("DELETE FROM source_items")
-                    _db.commit()
-                    _db.close()
-                    log.info("FRESH_CONTENT_RESET: final clear + retry from current source")
-                _items = await asyncio.to_thread(sources_mod.pull_pool, videos_to_pull)
+                try:
+                    await update.effective_chat.send_message(
+                        f"\u26a0\ufe0f Pulled {len(_items)}/{videos_to_pull} videos total across all sources. {videos_to_pull - len(_items)} accounts will skip this round."
+                    )
+                except Exception:
+                    pass
+            else:
+                try:
+                    await update.effective_chat.send_message(
+                        f"\u2705 Pulled {len(_items)}/{videos_to_pull} videos (combined from multiple sources)"
+                    )
+                except Exception:
+                    pass
             if _items:
                 try:
                     await update.effective_chat.send_message(
@@ -696,14 +715,13 @@ async def cmd_igcampaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except Exception:
                     pass
 
-        # Original check (only triggers if retry also failed)
-        if len(_items) < videos_to_pull:
+        # Last resort check: if we got 0 videos across ALL sources
+        if len(_items) == 0:
             context.user_data.pop("igcampaign_n", None)
             context.application.bot_data.pop("igcampaign_n", None)
             await pull_status.edit_text(
-                f"❌ Not enough fresh content in source. "
-                f"Need {videos_to_pull}, only {len(_items)} available. "
-                f"Add more content to the source folder and retry."
+                f"❌ No content available from any source. "
+                f"Add videos to at least one source folder and retry."
             )
             return
         for _item in _items:

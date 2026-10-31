@@ -250,13 +250,14 @@ def pull_pool(count: int) -> list[SourceItem]:
                 min_age_days, excluded, before,
             )
 
-    # All-or-nothing precheck
+    # Pull what's available — if fewer than requested, pull what we have
+    # (caller handles the shortfall by rotating to next source or re-consuming oldest)
     if len(remotes) < count:
         log.info(
-            "pool: only %d fresh videos available, need %d — no pull",
+            "pool: only %d fresh videos available, need %d — pulling what's available",
             len(remotes), count,
         )
-        return []
+        count = len(remotes)  # pull what we have
 
     # Direction: default asc (oldest-first). SOURCES_ORDER=desc reverses
     # so we consume the newest N first — useful when two deployments share
