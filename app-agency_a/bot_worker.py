@@ -633,40 +633,61 @@ async def cmd_igcampaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         # FRESH_CONTENT_RESET: auto-reset + retry + notify when not enough content
         if len(_items) < videos_to_pull:
-            # Multi-source rotation: try switching to next source before clearing
-            _source_switched = False
-            try:
-                _source_switched = sources_mod.advance_to_next_source()
-                if _source_switched:
-                    _rot_cfg = sources_mod.get_source_config()
-                    _total_srcs = len(_rot_cfg.get("folder_refs", [])) if _rot_cfg else 1
-                    _cur_src_idx = _rot_cfg.get("current_source_idx", 0) if _rot_cfg else 0
+            # Multi-source rotation: loop through ALL sources until one has enough content
+            # or all sources are exhausted. Then fall back to clearing + retry from current.
+            _max_rotations = 10  # safety limit
+            for _rot_attempt in range(_max_rotations):
+                _source_switched = False
+                try:
+                    _source_switched = sources_mod.advance_to_next_source()
+                    if _source_switched:
+                        _rot_cfg = sources_mod.get_source_config()
+                        _total_srcs = len(_rot_cfg.get("folder_refs", [])) if _rot_cfg else 1
+                        _cur_src_idx = _rot_cfg.get("current_source_idx", 0) if _rot_cfg else 0
+                        try:
+                            await update.effective_chat.send_message(
+                                f"\U0001f504 Source depleted \u2014 switched to source #{_cur_src_idx + 1} of {_total_srcs}"
+                            )
+                        except Exception:
+                            pass
+                except Exception:
+                    log.exception("SOURCE_ROTATION: advance failed")
+
+                if not _source_switched:
+                    # No more sources to switch to — break out of loop
                     try:
                         await update.effective_chat.send_message(
-                            f"\U0001f504 Source depleted \u2014 switched to source #{_cur_src_idx + 1} of {_total_srcs}"
+                            f"\U0001f504 Not enough fresh content ({len(_items)}/{videos_to_pull}). Resetting tracking to restart from oldest..."
                         )
                     except Exception:
                         pass
-            except Exception:
-                log.exception("SOURCE_ROTATION: advance failed")
+                    break
 
-            if not _source_switched:
-                try:
-                    await update.effective_chat.send_message(
-                        f"\U0001f504 Not enough fresh content ({len(_items)}/{videos_to_pull}). Resetting tracking to restart from oldest..."
-                    )
-                except Exception:
-                    pass
+                # Clear sources.db + retry pull from new source
+                import sqlite3 as _sq3
+                _sdb = os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "sources.db")
+                if os.path.exists(_sdb):
+                    _db = _sq3.connect(_sdb)
+                    _db.execute("DELETE FROM source_items")
+                    _db.commit()
+                    _db.close()
+                    log.info("FRESH_CONTENT_RESET: cleared sources.db, retrying after source rotation (attempt %d)" % (_rot_attempt + 1))
+                _items = await asyncio.to_thread(sources_mod.pull_pool, videos_to_pull)
 
-            import sqlite3 as _sq3
-            _sdb = os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "sources.db")
-            if os.path.exists(_sdb):
-                _db = _sq3.connect(_sdb)
-                _db.execute("DELETE FROM source_items")
-                _db.commit()
-                _db.close()
-                log.info("FRESH_CONTENT_RESET: cleared sources.db, retrying" + (" after source rotation" if _source_switched else ""))
-            _items = await asyncio.to_thread(sources_mod.pull_pool, videos_to_pull)
+                if len(_items) >= videos_to_pull:
+                    break  # got enough content from this source
+
+            # If still not enough after all rotations, do final clear + retry from current source
+            if len(_items) < videos_to_pull:
+                import sqlite3 as _sq3
+                _sdb = os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "sources.db")
+                if os.path.exists(_sdb):
+                    _db = _sq3.connect(_sdb)
+                    _db.execute("DELETE FROM source_items")
+                    _db.commit()
+                    _db.close()
+                    log.info("FRESH_CONTENT_RESET: final clear + retry from current source")
+                _items = await asyncio.to_thread(sources_mod.pull_pool, videos_to_pull)
             if _items:
                 try:
                     await update.effective_chat.send_message(
