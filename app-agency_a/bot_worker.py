@@ -1376,8 +1376,37 @@ async def cmd_igconnect(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if allowed and update.effective_user.id not in allowed:
         await update.message.reply_text("Not authorized.")
         return
-    ig = context.application.bot_data.get("iglogin")
-    if ig is None:
+
+    # Multi-app support: if INSTAGRAM_APPS env var is set (JSON list of {id, secret} pairs),
+    # use the active app (tracked in bot_data["igconnect_app_idx"]).
+    # Falls back to the single INSTAGRAM_APP_ID/SECRET if not configured.
+    _apps_json = os.environ.get("INSTAGRAM_APPS", "").strip()
+    _active_ig = context.application.bot_data.get("iglogin")
+    if _apps_json:
+        try:
+            _apps = json.loads(_apps_json)
+            _app_idx = context.application.bot_data.get("igconnect_app_idx", 0)
+            if _app_idx < 0 or _app_idx >= len(_apps):
+                _app_idx = 0
+            _active_app = _apps[_app_idx]
+            _app_id = str(_active_app.get("id", ""))
+            _app_secret = _active_app.get("secret", "")
+            _redirect = os.environ.get("INSTAGRAM_REDIRECT_URI", "")
+            _poll_secret = os.environ.get("CF_OAUTH_POLL_SECRET", "")
+            _tokens_path = os.path.join(
+                os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "iglogin_tokens.json"
+            )
+            _active_ig = iglogin_mod.IGLoginClient(
+                app_id=_app_id,
+                app_secret=_app_secret,
+                redirect_uri=_redirect,
+                tokens_path=_tokens_path,
+            )
+            log.info(f"cmd_igconnect: using INSTAGRAM_APPS[{_app_idx}] (app_id={_app_id})")
+        except Exception as e:
+            log.exception(f"cmd_igconnect: multi-app setup failed, falling back to default: {e}")
+
+    if _active_ig is None:
         await update.message.reply_text(
             "IG Login OAuth not configured for this bot.\n\n"
             "Set INSTAGRAM_APP_ID, INSTAGRAM_APP_SECRET, INSTAGRAM_REDIRECT_URI in .env."
@@ -1385,7 +1414,7 @@ async def cmd_igconnect(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     # Optional state param to identify this connect attempt (not required)
     state = update.message.text.partition(" ")[2].strip()
-    url = ig.build_authorize_url(state=state)
+    url = _active_ig.build_authorize_url(state=state)
     msg = (
         "*Instagram OAuth link*\n\n"
         "Send this link to the IG account owner. They must:\n"
@@ -1507,6 +1536,76 @@ async def cmd_iglogintokens(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"- @{t.get('username','?')} (uid `{t.get('user_id','?')}`), exp {t.get('expires_at','?')[:10]}")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
+
+
+async def cmd_igswitchapp(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Switch the active Instagram app for /igconnect. Usage: /igswitchapp [index]"""
+    _apps_json = os.environ.get("INSTAGRAM_APPS", "").strip()
+    if not _apps_json:
+        await update.message.reply_text(
+            "Multi-app not configured. Set INSTAGRAM_APPS env var "
+            "(JSON array of [{\"id\": \"...\", \"secret\": \"...\"}])."
+        )
+        return
+    try:
+        _apps = json.loads(_apps_json)
+    except Exception as e:
+        await update.message.reply_text(f"INSTAGRAM_APPS parse error: {e}")
+        return
+
+    args = update.message.text.partition(" ")[2].strip().split()
+    if args and args[0].isdigit():
+        _new_idx = int(args[0])
+        if _new_idx < 0 or _new_idx >= len(_apps):
+            await update.message.reply_text(f"Index out of range. Valid: 0..{len(_apps)-1}")
+            return
+        context.application.bot_data["igconnect_app_idx"] = _new_idx
+    else:
+        # Rotate to next
+        _cur = context.application.bot_data.get("igconnect_app_idx", 0)
+        _new_idx = (_cur + 1) % len(_apps)
+        context.application.bot_data["igconnect_app_idx"] = _new_idx
+
+    _app = _apps[_new_idx]
+    _app_id = str(_app.get("id", "?"))
+    await update.message.reply_text(
+        f"✅ Active Instagram app switched to #{_new_idx} (app_id={_app_id}).\n"
+        f"Next /igconnect will use this app.\n"
+        f"Total apps configured: {len(_apps)}"
+    )
+
+
+async def cmd_igshowapp(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show the active Instagram app + all configured apps."""
+    _apps_json = os.environ.get("INSTAGRAM_APPS", "").strip()
+    _cur_idx = context.application.bot_data.get("igconnect_app_idx", 0)
+    _default_id = os.environ.get("INSTAGRAM_APP_ID", "?")
+
+    if not _apps_json:
+        await update.message.reply_text(
+            f"Single-app mode.\n"
+            f"  INSTAGRAM_APP_ID: {_default_id}\n"
+            f"\nTo enable multi-app, set INSTAGRAM_APPS env var:"
+            f"\n  INSTAGRAM_APPS=[{{\"id\":\"APP_ID_1\",\"secret\":\"SECRET_1\"}},{{\"id\":\"APP_ID_2\",\"secret\":\"SECRET_2\"}}]"
+        )
+        return
+    try:
+        _apps = json.loads(_apps_json)
+    except Exception as e:
+        await update.message.reply_text(f"INSTAGRAM_APPS parse error: {e}")
+        return
+
+    lines = [f"📱 Multi-app mode — {len(_apps)} apps configured", ""]
+    for i, app in enumerate(_apps):
+        _id = str(app.get("id", "?"))
+        marker = " ← ACTIVE" if i == _cur_idx else ""
+        lines.append(f"  #{i}: app_id={_id}{marker}")
+    lines.append("")
+    lines.append(f"Default (INSTAGRAM_APP_ID in .env): {_default_id}")
+    lines.append(f"Active index: {_cur_idx}")
+    lines.append("")
+    lines.append("Use /igswitchapp to rotate to next app.")
+    await update.message.reply_text("\n".join(lines))
 
 
 async def cmd_igsetppa(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3107,6 +3206,8 @@ def build_application(bot_config):
     app.add_handler(CommandHandler("igproxies", cmd_igproxies))
     app.add_handler(CommandHandler("igsetppa", cmd_igsetppa))
     app.add_handler(CommandHandler("igshowppa", cmd_igshowppa))
+    app.add_handler(CommandHandler("igswitchapp", cmd_igswitchapp))
+    app.add_handler(CommandHandler("igshowapp", cmd_igshowapp))
     app.add_handler(CommandHandler("postnowigtest", cmd_postnowigtest))
     app.add_handler(CommandHandler("igrefresh", cmd_igrefresh))
     app.add_handler(CommandHandler("igcampaigngo", cmd_igcampaigngo))
