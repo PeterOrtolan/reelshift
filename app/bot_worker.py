@@ -2988,6 +2988,13 @@ def build_application(bot_config):
     sched = sched_mod.CampaignScheduler(_post_cb_v3)
     app.bot_data["sched"] = sched
 
+    # Initialize posted_videos dedup table (persists across source rotations)
+    try:
+        sources_mod.init_posted_videos_db()
+        log.info("posted_videos dedup table initialized")
+    except Exception as e:
+        log.warning(f"posted_videos init failed (non-critical): {e}")
+
     # Commands
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))

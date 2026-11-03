@@ -112,6 +112,80 @@ def advance_to_next_source() -> bool:
     return True
 
 
+# ---- Per-account posted video dedup (posted_videos table) ----
+# Persists across source rotations / FRESH_CONTENT_RESET clears.
+# Ensures no account gets the same source video twice.
+
+def init_posted_videos_db():
+    """Create posted_videos table in sources.db if not exists."""
+    import sqlite3 as _sq3
+    db = _STATE_DB
+    os.makedirs(os.path.dirname(db), exist_ok=True)
+    conn = _sq3.connect(str(db))
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS posted_videos (
+            account TEXT NOT NULL,
+            remote_id TEXT NOT NULL,
+            remote_name TEXT,
+            source_idx INTEGER,
+            posted_at TEXT NOT NULL,
+            ig_media_id TEXT,
+            PRIMARY KEY (account, remote_id)
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def get_posted_remote_ids(account: str) -> set:
+    """Return set of remote_ids already posted to this account."""
+    import sqlite3 as _sq3
+    try:
+        conn = _sq3.connect(str(_STATE_DB))
+        rows = conn.execute(
+            "SELECT remote_id FROM posted_videos WHERE account = ?",
+            (account,)
+        ).fetchall()
+        conn.close()
+        return {r[0] for r in rows}
+    except Exception:
+        return set()
+
+
+def record_posted_video(account: str, remote_id: str, remote_name: str = "",
+                        source_idx: int = 0, ig_media_id: str = ""):
+    """Record that a source video was posted to an account."""
+    import sqlite3 as _sq3
+    from datetime import datetime, timezone
+    try:
+        conn = _sq3.connect(str(_STATE_DB))
+        conn.execute(
+            "INSERT OR REPLACE INTO posted_videos (account, remote_id, remote_name, source_idx, posted_at, ig_media_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (account, remote_id, remote_name, source_idx,
+             datetime.now(timezone.utc).isoformat(), ig_media_id)
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        log.warning("posted_videos: failed to record: %s", e)
+
+
+def get_remote_id_for_local_path(local_path: str) -> str:
+    """Look up the remote_id for a given local source path from source_items."""
+    import sqlite3 as _sq3
+    try:
+        conn = _sq3.connect(str(_STATE_DB))
+        row = conn.execute(
+            "SELECT remote_id FROM source_items WHERE local_path = ?",
+            (local_path,)
+        ).fetchone()
+        conn.close()
+        return row[0] if row else ""
+    except Exception:
+        return ""
+
+
 # ---- Cutoff-date fallback: pull meta + notification flag ----
 # Synced from base app/sources/pool.py to fix `module 'sources' has no attribute 'get_last_pull_meta'`
 # AttributeError that fired on every cmd_igcampaign in this fork.

@@ -290,14 +290,53 @@ def build_queue(accounts, num_videos, ppa):
 
     queue = []
     running_offset = 0
+    # Per-account dedup: skip videos already posted to each account
+    # Uses posted_videos table in sources.db (persists across rotations)
+    import os as _os_mod
+    _posted_fn = None
+    try:
+        # Late import to avoid circular dependency
+        import sys as _sys_mod
+        _sys_mod.path.insert(0, _os_mod.path.join(_os_mod.environ.get("REELSHIFT_DATA_DIR", "/data"), "..", "app"))
+        from sources.pool import get_posted_remote_ids, get_remote_id_for_local_path
+        _posted_fn = get_posted_remote_ids
+        _remote_id_fn = get_remote_id_for_local_path
+    except Exception:
+        _posted_fn = None
+        _remote_id_fn = None
+
+    # Build remote_id list for each video_idx (lookup from source_items)
+    _video_remote_ids = []
+    if _remote_id_fn and hasattr(state, 'get') and state and state.get("sources"):
+        for src_path in state["sources"]:
+            rid = _remote_id_fn(src_path)
+            _video_remote_ids.append(rid)
+    # If lookup failed, fall back to empty (no dedup)
+    if len(_video_remote_ids) != num_videos:
+        _video_remote_ids = [""] * num_videos
+        _posted_fn = None  # disable dedup if lookup failed
+
+    _skipped = 0
     for account_idx, acc in enumerate(accounts):
-        for post_num in range(1, ppa_list[account_idx] + 1):
-            video_idx = (running_offset + post_num - 1) % num_videos
+        account_name = acc["model_name"]
+        posted_set = _posted_fn(account_name) if _posted_fn else set()
+        assigned = 0
+        attempts = 0
+        max_attempts = num_videos * 2  # safety limit
+        while assigned < ppa_list[account_idx] and attempts < max_attempts:
+            attempts += 1
+            video_idx = (running_offset + assigned) % num_videos
+            # Check dedup: skip if this video was already posted to this account
+            rid = _video_remote_ids[video_idx] if video_idx < len(_video_remote_ids) else ""
+            if rid and rid in posted_set:
+                _skipped += 1
+                running_offset += 1  # try next video
+                continue
             queue.append({
                 "account": acc["model_name"],
                 "ig_user_id": acc["ig_user_id"],
                 "ig_access_token": acc.get("ig_access_token"),
-                "post_num": post_num,
+                "post_num": assigned + 1,
                 "video_idx": video_idx,
                 "status": "pending",
                 "variant_url": None,
@@ -307,7 +346,13 @@ def build_queue(accounts, num_videos, ppa):
                 "caption": None,
                 "error": None,
             })
-        running_offset += ppa_list[account_idx]
+            assigned += 1
+            running_offset += 1
+        if assigned < ppa_list[account_idx]:
+            log.warning("build_queue: account %s only got %d/%d videos (dedup skipped %d)",
+                        account_name, assigned, ppa_list[account_idx], _skipped)
+    if _skipped > 0:
+        log.info("build_queue: dedup skipped %d already-posted video assignments", _skipped)
     return queue
 
 

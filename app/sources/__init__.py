@@ -58,6 +58,10 @@ from .pool import (
     clear_fallback_notified,
     set_source_config,
     advance_to_next_source,
+    init_posted_videos_db,
+    get_posted_remote_ids,
+    record_posted_video,
+    get_remote_id_for_local_path,
 )
 
 log = logging.getLogger(__name__)
