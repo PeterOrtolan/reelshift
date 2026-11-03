@@ -2003,6 +2003,26 @@ async def post_queue_item(app, queue_idx):
 
     if media_id:
         state = sched_mod.update_item(queue_idx, {"status": "posted", "media_id": media_id, "error": None})
+        # Record in posted_videos for per-account dedup (persists across source rotations)
+        try:
+            _acc = item.get("account", "")
+            _sources_list = state.get("sources", []) if state else []
+            _vidx = item.get("video_idx", 0)
+            _src_path = _sources_list[_vidx] if _vidx < len(_sources_list) else ""
+            _rid = sources_mod.get_remote_id_for_local_path(_src_path) if _src_path else ""
+            _rname = ""
+            if _rid:
+                import sqlite3 as _sq3_pv
+                _pv_db = os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "sources.db")
+                _pv_conn = _sq3_pv.connect(_pv_db)
+                _pv_row = _pv_conn.execute("SELECT remote_name FROM source_items WHERE remote_id = ?", (_rid,)).fetchone()
+                _pv_conn.close()
+                _rname = _pv_row[0] if _pv_row else ""
+            _src_cfg = sources_mod.get_source_config() or {}
+            _src_idx = _src_cfg.get("current_source_idx", 0)
+            sources_mod.record_posted_video(_acc, _rid, _rname, _src_idx, media_id)
+        except Exception:
+            log.debug("posted_videos: record skipped (non-critical)")
     else:
         state = sched_mod.update_item(queue_idx, {"status": "failed", "error": "Posting failed"})
 
