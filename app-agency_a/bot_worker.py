@@ -2874,8 +2874,22 @@ async def cmd_dashboard_today_multi(update, context):
 @dashboard_auth
 async def cmd_dashboard_insights_multi(update, context):
     args = update.message.text.partition(" ")[2].strip().split()
-    days = int(args[0]) if args and args[0].isdigit() else 7
-    lines = [f"📊 <b>Insights (last {days}d)</b>", ""]
+    _time_label = "last 7d"
+    if args:
+        _arg = args[0]
+        if _arg.endswith('h') and _arg[:-1].isdigit():
+            # Hours mode: /insights 24h → last 24 hours
+            _hours = int(_arg[:-1])
+            days = _hours / 24.0
+            _time_label = f"last {_hours}h"
+        elif _arg.isdigit():
+            days = int(_arg)
+            _time_label = f"last {days}d"
+        else:
+            days = 7
+    else:
+        days = 7
+    lines = [f"📊 <b>Insights ({_time_label})</b>", ""]
     # Combined totals (including new views stats)
     total = {
         "post_count": 0, "total_likes": 0, "total_comments": 0,
