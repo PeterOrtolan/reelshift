@@ -306,11 +306,17 @@ def build_queue(accounts, num_videos, ppa):
         _remote_id_fn = None
 
     # Build remote_id list for each video_idx (lookup from source_items)
+    # NOTE: build_queue doesn't receive `state` as a param — load it via load_state()
     _video_remote_ids = []
-    if _remote_id_fn and hasattr(state, 'get') and state and state.get("sources"):
-        for src_path in state["sources"]:
-            rid = _remote_id_fn(src_path)
-            _video_remote_ids.append(rid)
+    if _remote_id_fn:
+        try:
+            _build_state = load_state() or {}
+            _sources_list = _build_state.get("sources", [])
+            for src_path in _sources_list:
+                rid = _remote_id_fn(src_path)
+                _video_remote_ids.append(rid)
+        except Exception:
+            _video_remote_ids = []
     # If lookup failed, fall back to empty (no dedup)
     if len(_video_remote_ids) != num_videos:
         _video_remote_ids = [""] * num_videos
