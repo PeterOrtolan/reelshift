@@ -1608,6 +1608,59 @@ async def cmd_igshowapp(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines))
 
 
+@admin_only
+async def handle_captions_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Bulk import captions from a .txt file upload. One caption per line."""
+    doc = update.message.document
+    if not doc:
+        return
+    # Only handle .txt files
+    if not (doc.file_name and doc.file_name.lower().endswith(".txt")):
+        return
+    try:
+        # Download the file via the Telegram Bot API
+        tg_file = await context.bot.get_file(doc.file_id)
+        import tempfile as _tf
+        tmp_path = _tf.NamedTemporaryFile(mode="wb", suffix=".txt", delete=False).name
+        await tg_file.download_to_drive(tmp_path)
+        # Read contents
+        with open(tmp_path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        os.unlink(tmp_path)
+        # Split by lines, filter empty
+        lines = [line.strip() for line in content.splitlines() if line.strip()]
+        if not lines:
+            await update.message.reply_text("File is empty or has no valid caption lines.")
+            return
+        # Append all to captions.txt
+        captions_path = os.path.join(
+            os.environ.get("REELSHIFT_DATA_DIR", "/data"),
+            "configs", "captions.txt"
+        )
+        os.makedirs(os.path.dirname(captions_path), exist_ok=True)
+        needs_newline = False
+        if os.path.exists(captions_path) and os.path.getsize(captions_path) > 0:
+            with open(captions_path, "rb") as f:
+                f.seek(-1, 2)
+                needs_newline = f.read(1) != b"\n"
+        with open(captions_path, "a", encoding="utf-8") as f:
+            if needs_newline:
+                f.write("\n")
+            for line in lines:
+                f.write(line + "\n")
+        # Report
+        import captions as _cap_mod
+        status = _cap_mod.pool_status()
+        await update.message.reply_text(
+            f"\u2705 Added {len(lines)} captions from file!\n"
+            f"Total in pool: {status['total']}\n"
+            f"Used: {status['used']}\n"
+            f"Remaining: {status['remaining']}"
+        )
+    except Exception as e:
+        await update.message.reply_text(f"\u274c Failed to import captions: {e}")
+
+
 async def cmd_igsetppa(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Set per-account PPA override. Usage: /igsetppa <account> <N>
 
@@ -3054,6 +3107,12 @@ def build_application(bot_config):
     app.add_handler(CommandHandler("igshowppa", cmd_igshowppa))
     app.add_handler(CommandHandler("igswitchapp", cmd_igswitchapp))
     app.add_handler(CommandHandler("igshowapp", cmd_igshowapp))
+
+    # Bulk captions import — send a .txt file, bot imports all lines
+    app.add_handler(MessageHandler(
+        filters.Document.FileExtension("txt"),
+        handle_captions_file
+    ))
     app.add_handler(CommandHandler("postnowigtest", cmd_postnowigtest))
     app.add_handler(CommandHandler("igrefresh", cmd_igrefresh))
     app.add_handler(CommandHandler("igcampaigngo", cmd_igcampaigngo))
