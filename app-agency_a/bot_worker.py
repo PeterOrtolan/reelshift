@@ -665,16 +665,27 @@ async def cmd_igcampaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             _cfg_path_rot = os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "source_config.json")
                             with open(_cfg_path_rot, "w") as _fh_rot:
                                 _json_rot.dump(_rot_cfg, _fh_rot, indent=2)
-                            log.info("SOURCE_ROTATION: all sources exhausted, wrapped back to source #0")
+                            # CRITICAL: clear sources.db so all videos become "fresh" again
+                            import sqlite3 as _sq3_wrap
+                            _sdb_wrap = os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "sources.db")
+                            if os.path.exists(_sdb_wrap):
+                                _db_wrap = _sq3_wrap.connect(_sdb_wrap)
+                                _db_wrap.execute("DELETE FROM source_items")
+                                _db_wrap.commit()
+                                _db_wrap.close()
+                            log.info("SOURCE_ROTATION: all sources exhausted, wrapped back to source #0 + cleared sources.db")
                             try:
                                 await update.effective_chat.send_message(
                                     f"\U0001f504 All sources exhausted \u2014 wrapping back to source #1 (re-consuming oldest content)"
                                 )
                             except Exception:
                                 pass
+                            # DON'T break — continue the loop to re-pull from source #0 with fresh sources.db
+                            # The _max_rotations safety limit prevents infinite loops
+                            continue
                     except Exception:
                         log.exception("SOURCE_ROTATION: wrap-back failed")
-                    break
+                        break
 
                 # Clear sources.db + pull remaining from new source
                 import sqlite3 as _sq3
