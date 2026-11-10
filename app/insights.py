@@ -287,7 +287,6 @@ def get_all_accounts_followers(accounts, default_token: str):
     import json as _json
     import os as _os
     results = []
-    # Load IG Login tokens
     iglogin_path = _os.path.join(DATA_DIR, "state", "iglogin_tokens.json")
     iglogin = {}
     try:
@@ -312,3 +311,81 @@ def get_all_accounts_followers(accounts, default_token: str):
         count = fetch_followers_count(ig_id, token, base_url=base)
         results.append((name, count, ig_id))
     return results
+
+
+# ---- Cached followers (account_stats table) ----
+# Refreshed during the 6-hourly insights poll. /followers command reads from cache (instant).
+
+def init_account_stats():
+    """Create account_stats table in insights.db if not exists."""
+    import sqlite3 as _sq3
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    with _sq3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS account_stats (
+                ig_user_id    TEXT PRIMARY KEY,
+                username      TEXT,
+                followers_count INTEGER DEFAULT -1,
+                media_count   INTEGER DEFAULT -1,
+                last_updated  TEXT NOT NULL
+            )
+        """)
+        conn.commit()
+
+
+def update_followers_cache(accounts, default_token):
+    """Fetch followers_count for all accounts and cache in account_stats table."""
+    import json as _json
+    import sqlite3 as _sq3
+    from datetime import datetime as _dt, timezone as _tz
+    iglogin = {}
+    try:
+        with open(os.path.join(DATA_DIR, "state", "iglogin_tokens.json")) as f:
+            iglogin = _json.load(f) or {}
+    except Exception:
+        iglogin = {}
+    IG_BASE = "https://graph.instagram.com/v22.0"
+    updated = 0
+    now = _dt.now(_tz.utc).isoformat()
+    for acc in accounts:
+        ig_id = str(acc.get("ig_user_id", ""))
+        name = acc.get("model_name", "?")
+        rec = iglogin.get(ig_id)
+        if rec and rec.get("access_token"):
+            token = rec["access_token"]
+            base = IG_BASE
+        else:
+            token = acc.get("ig_access_token") or default_token
+            base = None
+        if not token:
+            continue
+        count = fetch_followers_count(ig_id, token, base_url=base)
+        if count >= 0:
+            try:
+                with _sq3.connect(DB_PATH) as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO account_stats (ig_user_id, username, followers_count, last_updated) "
+                        "VALUES (?, ?, ?, ?)",
+                        (ig_id, name, count, now)
+                    )
+                    conn.commit()
+                updated += 1
+            except Exception:
+                pass
+    log.info("followers_cache: updated %d/%d accounts", updated, len(accounts))
+    return updated
+
+
+def get_cached_followers():
+    """Read cached followers from account_stats. Returns list of (username, count, ig_user_id, last_updated)."""
+    import sqlite3 as _sq3
+    try:
+        with _sq3.connect(DB_PATH) as conn:
+            conn.row_factory = _sq3.Row
+            rows = conn.execute(
+                "SELECT username, followers_count, ig_user_id, last_updated "
+                "FROM account_stats ORDER BY followers_count DESC"
+            ).fetchall()
+            return [(r["username"], r["followers_count"], r["ig_user_id"], r["last_updated"]) for r in rows]
+    except Exception:
+        return []

@@ -1620,42 +1620,38 @@ async def cmd_igshowapp(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_dashboard_followers(update, context):
-    """Show all accounts across all deployments sorted by followers (highest first)."""
-    import accounts as _acc_mod
+    """Show all accounts sorted by followers (highest first). Reads from cache (instant)."""
     import insights as _insights_mod
     lines = ["📊 <b>Accounts by Followers</b>", ""]
     total_followers = 0
     total_accounts = 0
     all_results = []
+    _last_updated = "?"
     for label, path in _extra_deployments():
-        try:
-            _acc_mod.DATA_DIR = path
-            _acc_mod.ACCOUNTS_DIR = _os.path.join(path, "configs", "accounts")
-            accs = _acc_mod.list_accounts()
-        except Exception:
-            continue
-        if not accs:
-            continue
-        # Set insights DATA_DIR for this deployment
+        # Read from cached account_stats table (instant — no API calls)
         _old_data_dir = _insights_mod.DATA_DIR
         _insights_mod.DATA_DIR = path
-        # Get default token
-        _default_token = _os.environ.get("IG_ACCESS_TOKEN", "")
-        try:
-            results = _insights_mod.get_all_accounts_followers(accs, _default_token)
-        except Exception as e:
-            results = [(a.get("model_name", "?"), -1, a.get("ig_user_id", "")) for a in accs]
+        cached = _insights_mod.get_cached_followers()
         _insights_mod.DATA_DIR = _old_data_dir
-        for name, count, ig_id in results:
+        if not cached:
+            all_results.append((label, "(cache empty)", -1))
+            continue
+        for name, count, ig_id, updated_at in cached:
             all_results.append((label, name, count))
             if count > 0:
                 total_followers += count
             total_accounts += 1
-    # Sort by followers (highest first), -1 (errors) at the bottom
+            if updated_at and updated_at != "?":
+                _last_updated = updated_at[:19]
+    # Sort all by followers (highest first)
     all_results.sort(key=lambda x: x[2] if x[2] > 0 else -1, reverse=True)
     # Format output
     current_label = ""
     for label, name, count in all_results:
+        if name == "(cache empty)":
+            lines.append(f"\n🟢 <b>{label}</b>")
+            lines.append("  (cache empty — populates on next 6h refresh)")
+            continue
         if label != current_label:
             current_label = label
             lines.append(f"\n🟢 <b>{label}</b>")
@@ -1665,6 +1661,7 @@ async def cmd_dashboard_followers(update, context):
             lines.append(f"  {name}: (error)")
     lines.append("")
     lines.append(f"<b>Total: {total_followers:,} followers across {total_accounts} accounts</b>")
+    lines.append(f"<i>Cache last refreshed: {_last_updated} (every 6h)</i>")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
