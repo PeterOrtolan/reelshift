@@ -319,8 +319,9 @@ def get_all_accounts_followers(accounts, default_token: str):
 def init_account_stats():
     """Create account_stats table in insights.db if not exists."""
     import sqlite3 as _sq3
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    with _sq3.connect(DB_PATH) as conn:
+    _db = os.path.join(DATA_DIR, "state", "insights.db")
+    os.makedirs(os.path.dirname(_db), exist_ok=True)
+    with _sq3.connect(_db) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS account_stats (
                 ig_user_id    TEXT PRIMARY KEY,
@@ -338,6 +339,7 @@ def update_followers_cache(accounts, default_token):
     import json as _json
     import sqlite3 as _sq3
     from datetime import datetime as _dt, timezone as _tz
+    _db = os.path.join(DATA_DIR, "state", "insights.db")
     iglogin = {}
     try:
         with open(os.path.join(DATA_DIR, "state", "iglogin_tokens.json")) as f:
@@ -362,7 +364,7 @@ def update_followers_cache(accounts, default_token):
         count = fetch_followers_count(ig_id, token, base_url=base)
         if count >= 0:
             try:
-                with _sq3.connect(DB_PATH) as conn:
+                with _sq3.connect(_db) as conn:
                     conn.execute(
                         "INSERT OR REPLACE INTO account_stats (ig_user_id, username, followers_count, last_updated) "
                         "VALUES (?, ?, ?, ?)",
@@ -379,8 +381,9 @@ def update_followers_cache(accounts, default_token):
 def get_cached_followers():
     """Read cached followers from account_stats. Returns list of (username, count, ig_user_id, last_updated)."""
     import sqlite3 as _sq3
+    _db = os.path.join(DATA_DIR, "state", "insights.db")
     try:
-        with _sq3.connect(DB_PATH) as conn:
+        with _sq3.connect(_db) as conn:
             conn.row_factory = _sq3.Row
             rows = conn.execute(
                 "SELECT username, followers_count, ig_user_id, last_updated "
