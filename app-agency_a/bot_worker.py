@@ -1645,7 +1645,7 @@ async def cmd_dashboard_followers(update, context):
                 _last_updated = updated_at[:19]
     # Sort all by followers (highest first)
     all_results.sort(key=lambda x: x[2] if x[2] > 0 else -1, reverse=True)
-    # Format output
+    # Format output — split into chunks to avoid Telegram 4096 char limit
     current_label = ""
     for label, name, count in all_results:
         if name == "(cache empty)":
@@ -1662,7 +1662,25 @@ async def cmd_dashboard_followers(update, context):
     lines.append("")
     lines.append(f"<b>Total: {total_followers:,} followers across {total_accounts} accounts</b>")
     lines.append(f"<i>Cache last refreshed: {_last_updated} (every 6h)</i>")
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    # Split into chunks of ~3500 chars to stay under Telegram's 4096 limit
+    full_text = "\n".join(lines)
+    if len(full_text) <= 4000:
+        await update.message.reply_text(full_text, parse_mode="HTML")
+    else:
+        # Send in chunks
+        chunk_lines = []
+        chunk_len = 0
+        part = 1
+        for line in lines:
+            if chunk_len + len(line) + 1 > 3500 and chunk_lines:
+                await update.message.reply_text("\n".join(chunk_lines), parse_mode="HTML")
+                chunk_lines = []
+                chunk_len = 0
+                part += 1
+            chunk_lines.append(line)
+            chunk_len += len(line) + 1
+        if chunk_lines:
+            await update.message.reply_text("\n".join(chunk_lines), parse_mode="HTML")
 
 
 @admin_only
