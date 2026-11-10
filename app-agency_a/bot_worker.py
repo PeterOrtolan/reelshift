@@ -1645,20 +1645,14 @@ async def cmd_dashboard_followers(update, context):
                 _last_updated = updated_at[:19]
     # Sort all by followers (highest first)
     all_results.sort(key=lambda x: x[2] if x[2] > 0 else -1, reverse=True)
-    # Format output — split into chunks to avoid Telegram 4096 char limit
-    current_label = ""
+    # Format output — flat list, @ prefix, no per-bot grouping
     for label, name, count in all_results:
         if name == "(cache empty)":
-            lines.append(f"\n🟢 <b>{label}</b>")
-            lines.append("  (cache empty — populates on next 6h refresh)")
             continue
-        if label != current_label:
-            current_label = label
-            lines.append(f"\n🟢 <b>{label}</b>")
         if count >= 0:
-            lines.append(f"  {name}: {count:,} followers")
+            lines.append(f"@{name}: {count:,} followers")
         else:
-            lines.append(f"  {name}: (error)")
+            lines.append(f"@{name}: (error)")
     lines.append("")
     lines.append(f"<b>Total: {total_followers:,} followers across {total_accounts} accounts</b>")
     lines.append(f"<i>Cache last refreshed: {_last_updated} (every 6h)</i>")
