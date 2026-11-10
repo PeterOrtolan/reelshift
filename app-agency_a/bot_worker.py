@@ -3086,6 +3086,7 @@ def build_dashboard_application(token: str, password: str):
     app.add_handler(CommandHandler("today",    cmd_dashboard_today_multi))
     app.add_handler(CommandHandler("engagement", dashboard_auth(cmd_engagement.__wrapped__)))
     app.add_handler(CommandHandler("top",      dashboard_auth(cmd_top.__wrapped__)))
+    app.add_handler(CommandHandler("followers", cmd_dashboard_followers))
 
     return app
 
@@ -3379,9 +3380,6 @@ def build_application(bot_config):
     app.add_handler(CommandHandler("igshowapp", cmd_igshowapp))
 
     # Bulk captions import — send a .txt file, bot imports all lines
-    # Followers ranking command
-    app.add_handler(CommandHandler("followers", cmd_dashboard_followers))
-
     # Bulk captions import — send a .txt file, bot imports all lines
     app.add_handler(MessageHandler(
         filters.Document.FileExtension("txt"),
