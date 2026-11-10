@@ -263,3 +263,52 @@ def get_last_polled():
     with db_conn() as conn:
         row = conn.execute("SELECT MAX(last_polled) AS last FROM posts").fetchone()
         return row["last"] if row else None
+
+
+def fetch_followers_count(ig_user_id: str, token: str, base_url: str = None) -> int:
+    """Fetch followers_count for an IG account via Graph API."""
+    _base = base_url or BASE_URL
+    try:
+        r = requests.get(
+            f"{_base}/{ig_user_id}",
+            params={"fields": "followers_count,username", "access_token": token},
+            timeout=15,
+        ).json()
+        if "error" in r:
+            return -1
+        return r.get("followers_count", -1)
+    except Exception:
+        return -1
+
+
+def get_all_accounts_followers(accounts, default_token: str):
+    """Fetch followers_count for all accounts. Returns list of (username, followers, ig_user_id).
+    Uses IG Login tokens per account, falls back to default_token."""
+    import json as _json
+    import os as _os
+    results = []
+    # Load IG Login tokens
+    iglogin_path = _os.path.join(DATA_DIR, "state", "iglogin_tokens.json")
+    iglogin = {}
+    try:
+        with open(iglogin_path) as f:
+            iglogin = _json.load(f) or {}
+    except Exception:
+        iglogin = {}
+    IG_BASE = "https://graph.instagram.com/v22.0"
+    for acc in accounts:
+        ig_id = str(acc.get("ig_user_id", ""))
+        name = acc.get("model_name", "?")
+        rec = iglogin.get(ig_id)
+        if rec and rec.get("access_token"):
+            token = rec["access_token"]
+            base = IG_BASE
+        else:
+            token = acc.get("ig_access_token") or default_token
+            base = None
+        if not token:
+            results.append((name, -1, ig_id))
+            continue
+        count = fetch_followers_count(ig_id, token, base_url=base)
+        results.append((name, count, ig_id))
+    return results

@@ -1619,6 +1619,55 @@ async def cmd_igshowapp(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines))
 
 
+async def cmd_dashboard_followers(update, context):
+    """Show all accounts across all deployments sorted by followers (highest first)."""
+    import accounts as _acc_mod
+    import insights as _insights_mod
+    lines = ["📊 <b>Accounts by Followers</b>", ""]
+    total_followers = 0
+    total_accounts = 0
+    all_results = []
+    for label, path in _extra_deployments():
+        try:
+            _acc_mod.DATA_DIR = path
+            _acc_mod.ACCOUNTS_DIR = _os.path.join(path, "configs", "accounts")
+            accs = _acc_mod.list_accounts()
+        except Exception:
+            continue
+        if not accs:
+            continue
+        # Set insights DATA_DIR for this deployment
+        _old_data_dir = _insights_mod.DATA_DIR
+        _insights_mod.DATA_DIR = path
+        # Get default token
+        _default_token = _os.environ.get("IG_ACCESS_TOKEN", "")
+        try:
+            results = _insights_mod.get_all_accounts_followers(accs, _default_token)
+        except Exception as e:
+            results = [(a.get("model_name", "?"), -1, a.get("ig_user_id", "")) for a in accs]
+        _insights_mod.DATA_DIR = _old_data_dir
+        for name, count, ig_id in results:
+            all_results.append((label, name, count))
+            if count > 0:
+                total_followers += count
+            total_accounts += 1
+    # Sort by followers (highest first), -1 (errors) at the bottom
+    all_results.sort(key=lambda x: x[2] if x[2] > 0 else -1, reverse=True)
+    # Format output
+    current_label = ""
+    for label, name, count in all_results:
+        if label != current_label:
+            current_label = label
+            lines.append(f"\n🟢 <b>{label}</b>")
+        if count >= 0:
+            lines.append(f"  {name}: {count:,} followers")
+        else:
+            lines.append(f"  {name}: (error)")
+    lines.append("")
+    lines.append(f"<b>Total: {total_followers:,} followers across {total_accounts} accounts</b>")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
 @admin_only
 async def handle_captions_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Bulk import captions from a .txt file upload. One caption per line."""
@@ -3313,6 +3362,10 @@ def build_application(bot_config):
     app.add_handler(CommandHandler("igshowppa", cmd_igshowppa))
     app.add_handler(CommandHandler("igswitchapp", cmd_igswitchapp))
     app.add_handler(CommandHandler("igshowapp", cmd_igshowapp))
+
+    # Bulk captions import — send a .txt file, bot imports all lines
+    # Followers ranking command
+    app.add_handler(CommandHandler("followers", cmd_dashboard_followers))
 
     # Bulk captions import — send a .txt file, bot imports all lines
     app.add_handler(MessageHandler(
