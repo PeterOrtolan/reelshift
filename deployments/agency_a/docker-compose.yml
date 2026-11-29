@@ -17,6 +17,7 @@ services:
       - /opt/reelshift-graph/app-agency_a:/app:ro
       - /opt/reelshift-graph/deployments/anna:/extra/anna:ro
       - /opt/reelshift-graph/deployments/reelstestttbot:/extra/reelstestttbot:ro
+      - /opt/reelshift-graph/deployments/cole:/extra/cole:ro
       - reelshift_telegram-bot-api-data:/var/lib/telegram-bot-api:ro
     networks:
       - reelshift_default

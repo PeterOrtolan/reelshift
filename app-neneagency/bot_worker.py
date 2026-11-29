@@ -2299,6 +2299,90 @@ async def cmd_top(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------- END INSIGHTS COMMANDS ----------
 
+# ---- /followers (ported from app-agency_a) ----
+
+def _extra_deployments():
+    """Return list of (label, path) for all deployments this dashboard aggregates.
+    First entry is local (label from DEPLOYMENT_LABEL or dir basename).
+    EXTRA_DEPLOYMENTS accepts either 'path' or 'label:path' entries, comma-separated."""
+    local_path = os.environ.get("REELSHIFT_DATA_DIR", "/data")
+    local_label = os.environ.get("DEPLOYMENT_LABEL", "").strip() or (os.path.basename(local_path.rstrip("/")) or "local")
+    out = [(local_label, local_path)]
+    for entry in (os.environ.get("EXTRA_DEPLOYMENTS", "") or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        # Support "label:path" or bare "path"
+        if ":" in entry and not entry.startswith("/"):
+            label, _, p = entry.partition(":")
+            label = label.strip()
+            p = p.strip()
+        else:
+            p = entry
+            label = os.path.basename(p.rstrip("/"))
+        if p and os.path.isdir(p):
+            out.append((label, p))
+    return out
+
+
+async def cmd_dashboard_followers(update, context):
+    """Show all accounts sorted by followers (highest first). Reads from cache (instant)."""
+    import insights as _insights_mod
+    lines = ["📊 <b>Accounts by Followers</b>", ""]
+    total_followers = 0
+    total_accounts = 0
+    all_results = []
+    _last_updated = "?"
+    for label, path in _extra_deployments():
+        # Read from cached account_stats table (instant — no API calls)
+        _old_data_dir = _insights_mod.DATA_DIR
+        _insights_mod.DATA_DIR = path
+        cached = _insights_mod.get_cached_followers()
+        _insights_mod.DATA_DIR = _old_data_dir
+        if not cached:
+            all_results.append((label, "(cache empty)", -1))
+            continue
+        for name, count, ig_id, updated_at in cached:
+            all_results.append((label, name, count))
+            if count > 0:
+                total_followers += count
+            total_accounts += 1
+            if updated_at and updated_at != "?":
+                _last_updated = updated_at[:19]
+    # Sort all by followers (highest first)
+    all_results.sort(key=lambda x: x[2] if x[2] > 0 else -1, reverse=True)
+    # Format output — flat list, @ prefix, no per-bot grouping
+    for label, name, count in all_results:
+        if name == "(cache empty)":
+            continue
+        if count >= 0:
+            lines.append(f"@{name}: {count:,} followers")
+        else:
+            lines.append(f"@{name}: (error)")
+    lines.append("")
+    lines.append(f"<b>Total: {total_followers:,} followers across {total_accounts} accounts</b>")
+    lines.append(f"<i>Cache last refreshed: {_last_updated} (every 6h)</i>")
+    # Split into chunks of ~3500 chars to stay under Telegram's 4096 limit
+    full_text = "\n".join(lines)
+    if len(full_text) <= 4000:
+        await update.message.reply_text(full_text, parse_mode="HTML")
+    else:
+        # Send in chunks
+        chunk_lines = []
+        chunk_len = 0
+        part = 1
+        for line in lines:
+            if chunk_len + len(line) + 1 > 3500 and chunk_lines:
+                await update.message.reply_text("\n".join(chunk_lines), parse_mode="HTML")
+                chunk_lines = []
+                chunk_len = 0
+                part += 1
+            chunk_lines.append(line)
+            chunk_len += len(line) + 1
+        if chunk_lines:
+            await update.message.reply_text("\n".join(chunk_lines), parse_mode="HTML")
+
+
 
 
 # ---------- DASHBOARD BOT (read-only, password-auth) ----------
@@ -2465,6 +2549,7 @@ def build_dashboard_application(token: str, password: str):
     app.add_handler(CommandHandler("today",    dashboard_auth(cmd_today.__wrapped__)))
     app.add_handler(CommandHandler("engagement", dashboard_auth(cmd_engagement.__wrapped__)))
     app.add_handler(CommandHandler("top",      dashboard_auth(cmd_top.__wrapped__)))
+    app.add_handler(CommandHandler("followers", cmd_dashboard_followers))
 
     return app
 

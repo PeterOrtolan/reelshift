@@ -1331,13 +1331,16 @@ async def cmd_postnowigtest(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target = tokens[0]
     user_id = target["user_id"]
     username = target.get("username", user_id)
+    target_kind = target.get("kind", "classic")
     await update.message.reply_text(
-        f"Posting via IG Login to @{username}...\n\n"
+        f"Posting via IG Login ({target_kind}) to @{username}...\n\n"
         f"Video: {video_url}\n"
         f"Caption: {caption if caption else '(none)'}\n\n"
         f"This takes 30-60s (Instagram processes the video)."
     )
     def _do_post():
+        if target_kind == "unified":
+            return ig.publish_reel_unified(user_id, video_url, caption=caption)
         return ig.publish_reel(user_id, video_url, caption=caption)
     try:
         media_id = await asyncio.to_thread(_do_post)
@@ -1381,6 +1384,45 @@ async def cmd_igrefresh(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines))
 
 
+def _redact(s):
+    import re as _re
+    s = str(s)
+    s = _re.sub(r"[A-Za-z0-9_-]{32,}", "<redacted>", s)
+    return s[:300]
+
+
+def _active_ig_client(application):
+    """Reconstruct the IGLoginClient for the currently-active Instagram app
+    (INSTAGRAM_APPS[igconnect_app_idx]), including config_id if present.
+
+    Returns (client, is_unified). Falls back to (startup_iglogin, False) when
+    INSTAGRAM_APPS is unset or reconstruction fails. Used by /igauth and the CF
+    OAuth poller so a unified code is exchanged with the unified app's credentials.
+    """
+    _apps_json = os.environ.get("INSTAGRAM_APPS", "").strip()
+    if not _apps_json:
+        return application.bot_data.get("iglogin"), False
+    try:
+        _apps = json.loads(_apps_json)
+        _idx = application.bot_data.get("igconnect_app_idx", 0)
+        if _idx < 0 or _idx >= len(_apps):
+            _idx = 0
+        _app = _apps[_idx]
+        _tokens_path = os.path.join(
+            os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "iglogin_tokens.json")
+        _client = iglogin_mod.IGLoginClient(
+            app_id=str(_app.get("id", "")),
+            app_secret=_app.get("secret", ""),
+            redirect_uri=os.environ.get("INSTAGRAM_REDIRECT_URI", ""),
+            tokens_path=_tokens_path,
+            config_id=_app.get("config_id", "") or os.environ.get("META_CONFIG_ID", ""),
+        )
+        return _client, _client.is_unified
+    except Exception as e:
+        log.exception(f"_active_ig_client: reconstruction failed, using startup client: {e}")
+        return application.bot_data.get("iglogin"), False
+
+
 async def cmd_igconnect(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Generate an Instagram OAuth URL. Owner taps link, authorizes, gets a code."""
     allowed = context.application.bot_data.get("allowed_user_ids", [])
@@ -1393,6 +1435,7 @@ async def cmd_igconnect(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Falls back to the single INSTAGRAM_APP_ID/SECRET if not configured.
     _apps_json = os.environ.get("INSTAGRAM_APPS", "").strip()
     _active_ig = context.application.bot_data.get("iglogin")
+    _is_unified_connect = False
     if _apps_json:
         try:
             _apps = json.loads(_apps_json)
@@ -1402,6 +1445,7 @@ async def cmd_igconnect(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _active_app = _apps[_app_idx]
             _app_id = str(_active_app.get("id", ""))
             _app_secret = _active_app.get("secret", "")
+            _config_id = _active_app.get("config_id", "") or os.environ.get("META_CONFIG_ID", "")
             _redirect = os.environ.get("INSTAGRAM_REDIRECT_URI", "")
             _poll_secret = os.environ.get("CF_OAUTH_POLL_SECRET", "")
             _tokens_path = os.path.join(
@@ -1412,8 +1456,10 @@ async def cmd_igconnect(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 app_secret=_app_secret,
                 redirect_uri=_redirect,
                 tokens_path=_tokens_path,
+                config_id=_config_id,
             )
-            log.info(f"cmd_igconnect: using INSTAGRAM_APPS[{_app_idx}] (app_id={_app_id})")
+            _is_unified_connect = _active_ig.is_unified
+            log.info(f"cmd_igconnect: using INSTAGRAM_APPS[{_app_idx}] (app_id={_app_id}, unified={_is_unified_connect})")
         except Exception as e:
             log.exception(f"cmd_igconnect: multi-app setup failed, falling back to default: {e}")
 
@@ -1423,9 +1469,44 @@ async def cmd_igconnect(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Set INSTAGRAM_APP_ID, INSTAGRAM_APP_SECRET, INSTAGRAM_REDIRECT_URI in .env."
         )
         return
-    # Optional state param to identify this connect attempt (not required)
-    state = update.message.text.partition(" ")[2].strip()
-    url = _active_ig.build_authorize_url(state=state)
+    # State: identifies this connect attempt so the CF poller can route the
+    # returned code to the right exchange and reject unknown states.
+    # Unified flow => "u.<rand>" prefix (poller branches on it). Classic flow
+    # keeps the user-provided state if any (backwards compatible), else none.
+    import secrets as _secrets, time as _time
+    _relay_url = os.environ.get("OAUTH_RELAY_URL", "").strip().rstrip("/")
+    _relay_bot = os.environ.get("OAUTH_BOT_ID", "").strip()
+    _relay_secret = os.environ.get("OAUTH_POLL_SECRET", "").strip()
+    _legacy_cf = os.environ.get("OAUTH_RELAY_LEGACY_CF", "").strip().lower() in ("1", "true", "yes", "on")
+    _relay_mode = bool(_relay_url and _relay_bot and _relay_secret and not _legacy_cf)
+    if _relay_mode:
+        _flow = "u" if _is_unified_connect else "c"
+        state = iglogin_mod.build_relay_state(_relay_bot, _flow, _relay_secret)
+        _pending = context.application.bot_data.setdefault("pending_oauth", {})
+        _app_idx_for_state = context.application.bot_data.get("igconnect_app_idx", 0)
+        _now = _time.time()
+        for _k in list(_pending):
+            if _now - _pending[_k].get("ts", 0) > 1200:
+                _pending.pop(_k, None)
+        _pending[state] = {"flow": ("unified" if _is_unified_connect else "classic"), "app_idx": _app_idx_for_state, "ts": _now}
+        if _is_unified_connect:
+            url = _active_ig.build_authorize_url_unified(state=state)
+        else:
+            url = _active_ig.build_authorize_url(state=state)
+    elif _is_unified_connect:
+        state = "u." + _secrets.token_urlsafe(16)
+        _pending = context.application.bot_data.setdefault("pending_oauth", {})
+        _app_idx_for_state = context.application.bot_data.get("igconnect_app_idx", 0)
+        # Expire stale pending entries (>20 min old) to keep the dict small.
+        _now = _time.time()
+        for _k in list(_pending):
+            if _now - _pending[_k].get("ts", 0) > 1200:
+                _pending.pop(_k, None)
+        _pending[state] = {"flow": "unified", "app_idx": _app_idx_for_state, "ts": _now}
+        url = _active_ig.build_authorize_url_unified(state=state)
+    else:
+        state = update.message.text.partition(" ")[2].strip()
+        url = _active_ig.build_authorize_url(state=state)
     msg = (
         "*Instagram OAuth link*\n\n"
         "Send this link to the IG account owner. They must:\n"
@@ -1458,12 +1539,27 @@ async def cmd_igconnect(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(msg, disable_web_page_preview=True)
 
 
+def _save_poller_pause(context, paused):
+    context.application.bot_data["relay_poller_paused"] = paused
+    _st = context.application.bot_data.setdefault("relay_poller_state", {})
+    _st["paused"] = paused
+    _p = context.application.bot_data.get("relay_poller_path")
+    if _p:
+        try:
+            import json as _json
+            with open(_p, "w") as _f:
+                _json.dump(_st, _f)
+        except Exception:
+            pass
+
+
 async def cmd_igconnectstop(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Manually stop the CF OAuth poller (saves KV usage)."""
+    """Pause the OAuth poller (relay always-on or legacy CF on-demand)."""
     allowed = context.application.bot_data.get("allowed_user_ids", [])
     if allowed and update.effective_user.id not in allowed:
         await update.message.reply_text("Not authorized.")
         return
+    _save_poller_pause(context, True)
     job = context.application.bot_data.pop("cf_poller_job", None)
     context.application.bot_data.pop("cf_poller_stop_at", None)
     if job:
@@ -1471,20 +1567,67 @@ async def cmd_igconnectstop(update: Update, context: ContextTypes.DEFAULT_TYPE):
             job.schedule_removal()
         except Exception:
             pass
+    if context.application.bot_data.get("_relay_poll_tick") is not None:
+        await update.message.reply_text("OAuth poller: PAUSED (always-on relay). Use /igconnectstart to resume.")
+    elif job:
         await update.message.reply_text("CF OAuth poller stopped.")
     else:
-        await update.message.reply_text("CF OAuth poller was not running.")
+        await update.message.reply_text("OAuth poller was not running.")
 
 
-async def cmd_igconnectstatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Show CF OAuth poller status."""
+async def cmd_igconnectstart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Resume the OAuth poller."""
     allowed = context.application.bot_data.get("allowed_user_ids", [])
     if allowed and update.effective_user.id not in allowed:
         await update.message.reply_text("Not authorized.")
         return
+    _save_poller_pause(context, False)
+    _tick = context.application.bot_data.get("_relay_poll_tick")
+    if _tick is not None and hasattr(context.application, "job_queue") and context.application.job_queue is not None:
+        try:
+            _names = {_j.name for _j in context.application.job_queue.jobs()}
+        except Exception:
+            _names = set()
+        if "relay_poll" not in _names:
+            try:
+                _iv = float(os.environ.get("OAUTH_POLL_INTERVAL", "5") or 5)
+            except Exception:
+                _iv = 5.0
+            context.application.job_queue.run_repeating(_tick, interval=_iv, first=1, name="relay_poll")
+        await update.message.reply_text("OAuth poller: RESUMED.")
+    else:
+        await update.message.reply_text("OAuth poller resumed.")
+
+
+async def cmd_igconnectstatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show OAuth poller status (relay always-on or legacy CF)."""
+    allowed = context.application.bot_data.get("allowed_user_ids", [])
+    if allowed and update.effective_user.id not in allowed:
+        await update.message.reply_text("Not authorized.")
+        return
+    _st = context.application.bot_data.get("relay_status")
+    if _st is not None:
+        import datetime as _dt
+        def _fmt(_t):
+            try:
+                return _dt.datetime.fromtimestamp(_t).strftime("%Y-%m-%d %H:%M:%S") if _t else "never"
+            except Exception:
+                return "never"
+        _paused = context.application.bot_data.get("relay_poller_paused")
+        _lines = [
+            "OAuth poller: " + ("PAUSED" if _paused else "RUNNING (always-on relay)"),
+            "Last poll: " + _fmt(_st.get("last_poll")),
+            "Last success: " + _fmt(_st.get("last_success")),
+            "Last error: " + (_st.get("last_error") or "none"),
+            "Pending: " + str(_st.get("pending", 0)),
+        ]
+        if _st.get("backoff"):
+            _lines.append("Backoff: " + str(_st["backoff"]) + "s")
+        await update.message.reply_text("\n".join(_lines))
+        return
     poll_task = context.application.bot_data.get("_cf_oauth_poll_task")
     if not poll_task:
-        await update.message.reply_text("CF OAuth polling not configured for this bot.")
+        await update.message.reply_text("OAuth polling not configured for this bot.")
         return
     job = context.application.bot_data.get("cf_poller_job")
     if not job:
@@ -1493,9 +1636,7 @@ async def cmd_igconnectstatus(update: Update, context: ContextTypes.DEFAULT_TYPE
     import time as _time
     stop_at = context.application.bot_data.get("cf_poller_stop_at", 0)
     remaining = max(0, int(stop_at - _time.time()))
-    mins = remaining // 60
-    secs = remaining % 60
-    await update.message.reply_text(f"CF OAuth poller: RUNNING\nTime remaining: {mins}m {secs}s")
+    await update.message.reply_text("CF OAuth poller: RUNNING\nTime remaining: " + str(remaining // 60) + "m " + str(remaining % 60) + "s")
 
 
 async def cmd_igauth(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1513,19 +1654,37 @@ async def cmd_igauth(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Usage: /igauth <code>\n\nGet the code by running /igconnect first.")
         return
     await update.message.reply_text("Exchanging code for token...")
+    # Use the ACTIVE app's client (unified if /igswitchapp pointed at a config_id app).
+    _ig_client, _is_unified = _active_ig_client(context.application)
+    if _ig_client is None:
+        await update.message.reply_text("IG Login OAuth not configured for this bot.")
+        return
     try:
-        record = await asyncio.to_thread(ig.exchange_code, code)
+        if _is_unified:
+            records = await asyncio.to_thread(_ig_client.exchange_code_unified, code)
+            _lines = [f"*Unified Login connected ({len(records)} account(s))*"]
+            for _r in records:
+                _lines.append(f"- @{_r.get('username','?')} (uid `{_r.get('user_id','?')}`)")
+                try:
+                    _cfg = {"model_name": _r.get("username"), "ig_user_id": _r.get("user_id"), "share_to_feed": True}
+                    accounts_mod.add_account(json.dumps(_cfg))
+                    _lines.append("  auto-added to bot accounts.")
+                except Exception as _e:
+                    _lines.append(f"  (account add note: {_e})")
+            await update.message.reply_text("\n".join(_lines))
+        else:
+            record = await asyncio.to_thread(_ig_client.exchange_code, code)
+            msg = (
+                "*IG Login connected*\n\n"
+                f"Username: @{record.get('username', '?')}\n"
+                f"User ID: `{record.get('user_id', '?')}`\n"
+                f"Expires: {record.get('expires_at', '?')[:10]}\n"
+                f"Token: `{record.get('access_token', '')[:20]}...` (truncated)"
+            )
+            await update.message.reply_text(msg)
     except Exception as e:
         await update.message.reply_text(f"Exchange failed: {e}")
         return
-    msg = (
-        "*IG Login connected*\n\n"
-        f"Username: @{record.get('username', '?')}\n"
-        f"User ID: `{record.get('user_id', '?')}`\n"
-        f"Expires: {record.get('expires_at', '?')[:10]}\n"
-        f"Token: `{record.get('access_token', '')[:20]}...` (truncated)"
-    )
-    await update.message.reply_text(msg)
 
 
 async def cmd_iglogintokens(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1617,6 +1776,30 @@ async def cmd_igshowapp(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines.append("")
     lines.append("Use /igswitchapp to rotate to next app.")
     await update.message.reply_text("\n".join(lines))
+
+
+def _extra_deployments():
+    """Return list of (label, path) for all deployments this dashboard aggregates.
+    First entry is local (label from DEPLOYMENT_LABEL or dir basename).
+    EXTRA_DEPLOYMENTS accepts either 'path' or 'label:path' entries, comma-separated."""
+    local_path = os.environ.get("REELSHIFT_DATA_DIR", "/data")
+    local_label = os.environ.get("DEPLOYMENT_LABEL", "").strip() or (os.path.basename(local_path.rstrip("/")) or "local")
+    out = [(local_label, local_path)]
+    for entry in (os.environ.get("EXTRA_DEPLOYMENTS", "") or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        # Support "label:path" or bare "path"
+        if ":" in entry and not entry.startswith("/"):
+            label, _, p = entry.partition(":")
+            label = label.strip()
+            p = p.strip()
+        else:
+            p = entry
+            label = os.path.basename(p.rstrip("/"))
+        if p and os.path.isdir(p):
+            out.append((label, p))
+    return out
 
 
 async def cmd_dashboard_followers(update, context):
@@ -2094,13 +2277,21 @@ async def post_queue_item(app, queue_idx):
         pass
     if _iglogin_rec:
         _token = _iglogin_rec["access_token"]
-        _base = "https://graph.instagram.com/v21.0"
-        log.info(f"post_queue_item[{queue_idx}]: routing via IG Login (@{_iglogin_rec.get('username','?')})" + (f" [proxy set]" if _proxy_url else ""))
+        _ig_kind = _iglogin_rec.get("kind", "classic")
+        log.info(f"post_queue_item[{queue_idx}]: routing via IG Login (@{_iglogin_rec.get('username','?')}, kind={_ig_kind})" + (f" [proxy set]" if _proxy_url else ""))
         try:
-            media_id = await asyncio.to_thread(
-                _ig_login.publish_reel,
-                item["ig_user_id"], item["variant_url"], cap, True, 10, 60, _proxy_url,
-            )
+            if _ig_kind == "unified":
+                # Unified Login: graph.facebook.com + resumable upload (file fetched
+                # to disk by the bot, not the R2 URL handed to Meta).
+                media_id = await asyncio.to_thread(
+                    _ig_login.publish_reel_unified,
+                    item["ig_user_id"], item["variant_url"], cap, True, 10, 60, _proxy_url,
+                )
+            else:
+                media_id = await asyncio.to_thread(
+                    _ig_login.publish_reel,
+                    item["ig_user_id"], item["variant_url"], cap, True, 10, 60, _proxy_url,
+                )
             _iglogin_used = True
         except Exception as e:
             log.exception(f"Post raised for item {queue_idx} (IG Login)")
@@ -2457,7 +2648,8 @@ async def handle_postnow_callback(update: Update, context: ContextTypes.DEFAULT_
             f"⚙️ Processing for {len(selected)} account(s)..."
         )
         result = await asyncio.to_thread(
-            _postnow_process_and_post, pending["raw_path"], selected
+            _postnow_process_and_post, pending["raw_path"], selected,
+            context.application.bot_data.get("iglogin"),
         )
         lines = [f"✅ {result['ok_count']}/{len(selected)} posted:"]
         for r in result["results"]:
@@ -2480,8 +2672,10 @@ def _cleanup_postnow(context):
             pass
 
 
-def _postnow_process_and_post(raw_path, selected_names):
-    """Same single-video flow as before, kept for emergency manual posting."""
+def _postnow_process_and_post(raw_path, selected_names, ig_client=None):
+    """Same single-video flow as before, kept for emergency manual posting.
+    Routes IG Login / Unified accounts through publish_reel[_unified]; falls back
+    to FB Login (_post_reel_sync + ig_access_token) for legacy accounts."""
     results = []
     processed_path = None
     r2_key = None
@@ -2498,7 +2692,14 @@ def _postnow_process_and_post(raw_path, selected_names):
             if not cfg:
                 results.append({"name": name, "ok": False, "error": "Not found"})
                 continue
-            mid = _post_reel_sync(cfg["ig_user_id"], url, cap, True, cfg.get("ig_access_token"))
+            _ig_rec = ig_client.get_token(cfg["ig_user_id"]) if ig_client else None
+            if _ig_rec and _ig_rec.get("access_token"):
+                if _ig_rec.get("kind") == "unified":
+                    mid = ig_client.publish_reel_unified(cfg["ig_user_id"], url, cap)
+                else:
+                    mid = ig_client.publish_reel(cfg["ig_user_id"], url, cap)
+            else:
+                mid = _post_reel_sync(cfg["ig_user_id"], url, cap, True, cfg.get("ig_access_token"))
             if mid:
                 results.append({"name": name, "ok": True, "caption": cap, "media_id": mid})
                 ok_count += 1
@@ -2639,6 +2840,54 @@ def _fmt_post_line(p):
     return f"  {ts_str} @{p['username']}{views_str} \u2764\ufe0f {likes} \U0001f4ac {comments}"
 
 
+def _deployment_insights_summary(path, since_iso, today_iso):
+    """Per-deployment insights summary from {path}/state/insights.db.
+    since_iso/today_iso are precomputed UTC ISO cutoffs (caller picks days vs hours
+    window). Returns posts_today, post_count (window), account_count, likes,
+    comments, last_polled."""
+    db = os.path.join(path, "state", "insights.db")
+    if not os.path.exists(db):
+        return None
+    try:
+        import sqlite3
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("""
+            SELECT COUNT(*) AS post_count,
+                   COUNT(DISTINCT ig_user_id) AS account_count,
+                   COALESCE(SUM(like_count), 0) AS total_likes,
+                   COALESCE(SUM(comments_count), 0) AS total_comments,
+                   COALESCE(SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), 0) AS posts_today
+            FROM posts WHERE timestamp >= ?
+        """, (today_iso, since_iso)).fetchone()
+        lp = conn.execute("SELECT MAX(last_polled) AS last FROM posts").fetchone()
+        conn.close()
+        d = dict(row) if row else {}
+        d["last_polled"] = lp["last"] if lp else None
+        return d
+    except Exception:
+        return None
+
+
+def _deployment_status(last_polled):
+    """Status emoji from last_polled freshness: green <=6h, yellow <=24h, red otherwise."""
+    from datetime import datetime, timezone
+    if not last_polled:
+        return "\U0001f534"
+    try:
+        lp = datetime.fromisoformat(last_polled)
+        if lp.tzinfo is None:
+            lp = lp.replace(tzinfo=timezone.utc)
+        age_h = (datetime.now(timezone.utc) - lp).total_seconds() / 3600
+    except Exception:
+        return "\U0001f534"
+    if age_h <= 6:
+        return "\U0001f7e2"
+    if age_h <= 24:
+        return "\U0001f7e1"
+    return "\U0001f534"
+
+
 @admin_only
 async def cmd_insights(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Summary across all accounts for last 7 days, OR per-account if @username given."""
@@ -2658,18 +2907,45 @@ async def cmd_insights(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("\n".join(lines))
         return
 
-    days = int(args[0]) if args and args[0].isdigit() else 7
-    s = insights_mod.query_summary(days=days)
-    last = insights_mod.get_last_polled()
-    msg = (
-        f"\U0001f4ca Last {days} days summary\n"
-        f"{s.get('post_count',0)} posts across {s.get('account_count',0)} accounts\n"
-        f"\u2764\ufe0f {s.get('total_likes',0)} likes  \U0001f4ac {s.get('total_comments',0)} comments"
-    )
-    if s.get("posts_with_views", 0) > 0:
-        msg += f"\n\U0001f440 {s.get('total_views',0)} views ({s.get('posts_with_views',0)} posts)"
-    if last:
-        msg += f"\n\nCache last updated: {last[:16]}"
+    # Window: "7"->7d (weekly), "1"->1d (daily), "30"->30d, "6h"->6h (hourly); default 7d
+    import re as _re
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    window_label = "7d"
+    since = (_dt.now(_tz.utc) - _td(days=7)).isoformat()
+    if args:
+        m = _re.match(r"^(\d+)([dh])?$", args[0].lower())
+        if m:
+            n = int(m.group(1)); unit = m.group(2) or "d"
+            if unit == "h":
+                window_label = f"{n}h"
+                since = (_dt.now(_tz.utc) - _td(hours=n)).isoformat()
+            else:
+                window_label = f"{n}d"
+                since = (_dt.now(_tz.utc) - _td(days=n)).isoformat()
+    today_iso = _dt.now(_tz.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    # Per-deployment blocks + COMBINED line
+    blocks = []
+    c_today = c_likes = c_comments = 0
+    last_all = None
+    for label, dpath in _extra_deployments():
+        ds = _deployment_insights_summary(dpath, since, today_iso)
+        if ds is None:
+            blocks.append(f"\U0001f534 {label}\n  \U0001f4ec (no insights DB)")
+            continue
+        st = _deployment_status(ds["last_polled"])
+        blocks.append(
+            f"{st} {label}\n"
+            f"  \U0001f4ec {ds['posts_today']} today \u00b7 {ds['post_count']} in {window_label}\n"
+            f"  \u2764\ufe0f {ds['total_likes']} likes \u00b7 \U0001f4ac {ds['total_comments']} comments"
+        )
+        c_today += ds["posts_today"]; c_likes += ds["total_likes"]; c_comments += ds["total_comments"]
+        if ds["last_polled"] and (last_all is None or ds["last_polled"] > last_all):
+            last_all = ds["last_polled"]
+    sep = "\u2501" * 16
+    msg = f"\U0001f4ca Insights (last {window_label})\n\n" + "\n\n".join(blocks)
+    msg += f"\n\n{sep}\nCOMBINED: \U0001f4ec {c_today} today \u00b7 \u2764\ufe0f {c_likes} \u00b7 \U0001f4ac {c_comments}"
+    if last_all:
+        msg += f"\n\nCache last updated: {last_all[:16]}"
     else:
         msg += "\n\n\u26a0\ufe0f Cache empty \u2014 run /insightsrefresh"
     await update.message.reply_text(msg)
@@ -2845,210 +3121,51 @@ async def cmd_dashboard_help(update, context):
     )
 
 
-@dashboard_auth
-async def cmd_dashboard_accounts(update, context):
-    accounts = accounts_mod.list_accounts()
-    lines = [f"\U0001f4cb {len(accounts)} accounts:"]
-    for acc in sorted(accounts, key=lambda a: a["model_name"]):
-        lines.append(f"  @{acc['model_name']}")
-    await update.message.reply_text("\n".join(lines))
-
-
-def _extra_deployments():
-    """Return list of (label, path) for all deployments this dashboard aggregates.
-    First entry is local (label from DEPLOYMENT_LABEL or dir basename).
-    EXTRA_DEPLOYMENTS accepts either 'path' or 'label:path' entries, comma-separated."""
-    local_path = os.environ.get("REELSHIFT_DATA_DIR", "/data")
-    local_label = os.environ.get("DEPLOYMENT_LABEL", "").strip() or (os.path.basename(local_path.rstrip("/")) or "local")
-    out = [(local_label, local_path)]
-    for entry in (os.environ.get("EXTRA_DEPLOYMENTS", "") or "").split(","):
-        entry = entry.strip()
-        if not entry:
-            continue
-        # Support "label:path" or bare "path"
-        if ":" in entry and not entry.startswith("/"):
-            label, _, p = entry.partition(":")
-            label = label.strip()
-            p = p.strip()
-        else:
-            p = entry
-            label = os.path.basename(p.rstrip("/"))
-        if p and os.path.isdir(p):
-            out.append((label, p))
-    return out
-
-
 def _read_accounts(path):
+    """Return sorted list of account model_names from {path}/configs/accounts/*.json."""
     d = os.path.join(path, "configs", "accounts")
     if not os.path.isdir(d):
         return []
-    return sorted([f[:-5] for f in os.listdir(d) if f.endswith(".json")])
-
-
-def _read_queue_summary(path):
-    tpath = os.path.join(path, "state", "today.json")
-    summary = {"total": 0, "posted": 0, "scheduled": 0, "variant_ready": 0, "pending": 0, "failed": 0}
-    if not os.path.exists(tpath):
-        return summary
-    try:
-        with open(tpath) as f:
-            state = json.load(f)
-        for item in state.get("queue", []):
-            summary["total"] += 1
-            s = item.get("status", "unknown")
-            summary[s] = summary.get(s, 0) + 1
-    except Exception:
-        pass
-    return summary
-
-
-def _read_insights_summary(path, days=7):
-    """Read insights.db for last N days summary (including views stats)."""
-    import sqlite3
-    dbpath = os.path.join(path, "state", "insights.db")
-    out = {
-        "post_count": 0,
-        "account_count": 0,
-        "total_likes": 0,
-        "total_comments": 0,
-        "total_views": 0,
-        "posts_today": 0,
-        "posts_with_views": 0,   # NEW — count of posts where views IS NOT NULL
-        "avg_views": 0,          # NEW — avg views per post-with-views
-        "max_views": 0,           # NEW — highest views
-        "min_views": 0,           # NEW — lowest views (excluding NULL)
-    }
-    if not os.path.exists(dbpath):
-        return out
-    try:
-        from datetime import datetime as _dt, timedelta as _td
-        conn = sqlite3.connect(f"file:{dbpath}?mode=ro", uri=True)
-        cutoff = (_dt.utcnow() - _td(days=days)).isoformat()
-        row = conn.execute(
-            "SELECT "
-            "  COUNT(*), "
-            "  COUNT(DISTINCT username), "
-            "  COALESCE(SUM(like_count),0), "
-            "  COALESCE(SUM(comments_count),0), "
-            "  COALESCE(SUM(views),0), "
-            "  COUNT(views), "                          # posts_with_views (non-null)
-            "  COALESCE(CAST(AVG(views) AS INTEGER),0), " # avg_views
-            "  COALESCE(MAX(views),0), "                  # max_views
-            "  COALESCE(MIN(views),0) "                   # min_views (only non-null counted)
-            "FROM posts WHERE timestamp > ?",
-            (cutoff,)
-        ).fetchone()
-        today_cutoff = (_dt.utcnow() - _td(days=1)).isoformat()
-        today_row = conn.execute(
-            "SELECT COUNT(*) FROM posts WHERE timestamp > ?", (today_cutoff,)
-        ).fetchone()
-        conn.close()
-        out.update({
-            "post_count": row[0] or 0,
-            "account_count": row[1] or 0,
-            "total_likes": row[2] or 0,
-            "total_comments": row[3] or 0,
-            "total_views": row[4] or 0,
-            "posts_today": today_row[0] or 0 if today_row else 0,
-            "posts_with_views": row[5] or 0,
-            "avg_views": row[6] or 0,
-            "max_views": row[7] or 0,
-            "min_views": row[8] or 0,
-        })
-    except Exception:
-        pass
-    return out
+    return sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json"))
 
 
 @dashboard_auth
-async def cmd_dashboard_accounts_multi(update, context):
-    lines = ["📊 <b>Accounts</b>", ""]
+async def cmd_dashboard_accounts(update, context):
+    """List all accounts across every aggregated deployment (local + EXTRA_DEPLOYMENTS)."""
+    by_label = []  # [(label, [names])]
     total = 0
     for label, path in _extra_deployments():
-        accs = _read_accounts(path)
-        total += len(accs)
-        lines.append(f"🟢 <b>{label}</b>")
-        lines.append(f"  👥 {len(accs)} accounts")
-        for a in accs:
-            lines.append(f"    @{a}")
+        names = _read_accounts(path)
+        by_label.append((label, names))
+        total += len(names)
+    lines = [f"\U0001f4cb {total} accounts across {len(by_label)} deployment(s):"]
+    for label, names in by_label:
         lines.append("")
-    lines.append("━" * 14)
-    lines.append(f"<b>COMBINED:</b> 👥 {total} accounts")
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-
-
-@dashboard_auth
-async def cmd_dashboard_today_multi(update, context):
-    lines = ["📅 <b>Today's Queue</b>", ""]
-    combined = {"total": 0, "posted": 0, "scheduled": 0, "variant_ready": 0, "pending": 0, "failed": 0}
-    for label, path in _extra_deployments():
-        s = _read_queue_summary(path)
-        for k in combined:
-            combined[k] += s.get(k, 0)
-        lines.append(f"🟢 <b>{label}</b>")
-        lines.append(f"  📋 {s['total']} total — ✅ {s['posted']} · 🕒 {s['scheduled']} · ⏳ {s['pending']} · ❌ {s['failed']}")
-        lines.append("")
-    lines.append("━" * 14)
-    lines.append(f"<b>COMBINED:</b> 📋 {combined['total']} · ✅ {combined['posted']} · 🕒 {combined['scheduled']} · ⏳ {combined['pending']} · ❌ {combined['failed']}")
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-
-
-@dashboard_auth
-async def cmd_dashboard_insights_multi(update, context):
-    args = update.message.text.partition(" ")[2].strip().split()
-    _time_label = "last 7d"
-    if args:
-        _arg = args[0]
-        if _arg.endswith('h') and _arg[:-1].isdigit():
-            # Hours mode: /insights 24h → last 24 hours
-            _hours = int(_arg[:-1])
-            days = _hours / 24.0
-            _time_label = f"last {_hours}h"
-        elif _arg.isdigit():
-            days = int(_arg)
-            _time_label = f"last {days}d"
-        else:
-            days = 7
+        lines.append(f"<b>{label}</b> ({len(names)}):")
+        for name in names:
+            lines.append(f"  @{name}")
+    full_text = "\n".join(lines)
+    if len(full_text) <= 4000:
+        await update.message.reply_text(full_text, parse_mode="HTML")
     else:
-        days = 7
-    lines = [f"📊 <b>Insights ({_time_label})</b>", ""]
-    # Combined totals (including new views stats)
-    total = {
-        "post_count": 0, "total_likes": 0, "total_comments": 0,
-        "total_views": 0, "posts_today": 0, "account_count": 0,
-        "posts_with_views": 0, "max_views": 0, "min_views": None,
-    }
-    for label, path in _extra_deployments():
-        s = _read_insights_summary(path, days=days)
-        for k in total:
-            if k == "min_views":
-                # min: skip 0 (no views data) — only consider non-zero
-                sv = s.get(k, 0)
-                if sv > 0:
-                    total[k] = sv if total[k] is None else min(total[k], sv)
-            elif k == "max_views":
-                total[k] = max(total[k], s.get(k, 0))
-            else:
-                total[k] += s.get(k, 0)
-        lines.append(f"🟢 <b>{label}</b>")
-        lines.append(f"  📬 {s['posts_today']} today · {s['post_count']} in {days}d · {s['account_count']} accounts")
-        lines.append(f"  ❤️ {s['total_likes']:,} likes · 💬 {s['total_comments']:,} comments")
-        # Always display views line (even when 0) so the user sees the format is in place
-        avg_v = s.get('avg_views', 0)
-        max_v = s.get('max_views', 0)
-        min_v = s.get('min_views', 0)
-        pwv = s.get('posts_with_views', 0)
-        lines.append(f"  👁 {s['total_views']:,} views (avg {avg_v:,} · max {max_v:,} · min {min_v:,} · {pwv}/{s['post_count']} w/ views)")
-        lines.append("")
-    lines.append("━" * 28)
-    lines.append(f"<b>COMBINED</b>")
-    lines.append(f"  📬 {total['posts_today']} today · {total['post_count']} in {days}d")
-    lines.append(f"  ❤️ {total['total_likes']:,} likes · 💬 {total['total_comments']:,} comments")
-    # Always display combined views line (even when 0)
-    avg_combined = (total['total_views'] // total['posts_with_views']) if total['posts_with_views'] else 0
-    min_combined = total['min_views'] if total['min_views'] is not None else 0
-    lines.append(f"  👁 {total['total_views']:,} views (avg {avg_combined:,} · max {total['max_views']:,} · min {min_combined:,} · {total['posts_with_views']} w/ views)")
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+        # Chunk to stay under Telegram's 4096-char limit. Lines are atomic
+        # (no HTML tag spans lines), so splitting between lines is safe.
+        chunks = []
+        cur = []
+        cur_len = 0
+        for line in lines:
+            add = len(line) + 1
+            if cur and cur_len + add > 3900:
+                chunks.append("\n".join(cur))
+                cur = []
+                cur_len = 0
+            cur.append(line)
+            cur_len += add
+        if cur:
+            chunks.append("\n".join(cur))
+        total_parts = len(chunks)
+        for i, ch in enumerate(chunks, 1):
+            await update.message.reply_text(ch + f"\n\n({i}/{total_parts})", parse_mode="HTML")
 
 
 def build_dashboard_application(token: str, password: str):
@@ -3073,11 +3190,11 @@ def build_dashboard_application(token: str, password: str):
 
     # Auth-required dashboard commands
     app.add_handler(CommandHandler("logout", cmd_dashboard_logout))
-    app.add_handler(CommandHandler("accounts", cmd_dashboard_accounts_multi))
+    app.add_handler(CommandHandler("accounts", cmd_dashboard_accounts))
 
     # Reuse existing read-only handlers, but rewrap with dashboard auth
-    app.add_handler(CommandHandler("insights", cmd_dashboard_insights_multi))
-    app.add_handler(CommandHandler("today",    cmd_dashboard_today_multi))
+    app.add_handler(CommandHandler("insights", dashboard_auth(cmd_insights.__wrapped__)))
+    app.add_handler(CommandHandler("today",    dashboard_auth(cmd_today.__wrapped__)))
     app.add_handler(CommandHandler("engagement", dashboard_auth(cmd_engagement.__wrapped__)))
     app.add_handler(CommandHandler("top",      dashboard_auth(cmd_top.__wrapped__)))
     app.add_handler(CommandHandler("followers", cmd_dashboard_followers))
@@ -3182,10 +3299,42 @@ def build_application(bot_config):
                     ok = sum(1 for _r in results if _r.get("status") == "ok")
                     err = sum(1 for _r in results if _r.get("status") == "error")
                     print(f"IGLogin daily refresh: {ok} ok, {err} errors")
-                    if err > 0:
-                        for _r in results:
-                            if _r.get("status") == "error":
-                                print(f"  REFRESH ERROR @{_r.get('username','?')}: {_r.get('error','?')}")
+                if err > 0:
+                    for _r in results:
+                        if _r.get("status") == "error":
+                            print(f"  REFRESH ERROR @{_r.get('username','?')}: {_r.get('error','?')}")
+                # Unified token health: refresh_all skips unified tokens (no refresh
+                # endpoint). Run a debug_token check using the UNIFIED app's id|secret,
+                # and alert when a token is dead (client removed the app or moved the
+                # account to another business portfolio).
+                try:
+                    _apps_list = json.loads(os.environ.get("INSTAGRAM_APPS", "[]") or "[]")
+                    _apps_by_id = {str(_a.get("id", "")): _a.get("secret", "") for _a in _apps_list if _a.get("id")}
+                    _unified_app = next((_a for _a in _apps_list if _a.get("config_id")), None)
+                    if _unified_app and any(t.get("kind") == "unified" for t in _ig.list_tokens()):
+                        _u_client = iglogin_mod.IGLoginClient(
+                            app_id=str(_unified_app.get("id", "")),
+                            app_secret=_unified_app.get("secret", ""),
+                            redirect_uri=os.environ.get("INSTAGRAM_REDIRECT_URI", ""),
+                            tokens_path=os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "iglogin_tokens.json"),
+                            config_id=_unified_app.get("config_id", ""),
+                        )
+                        _uresults = await asyncio.to_thread(_u_client.debug_token_check, _proxy_map, _apps_by_id)
+                        _invalid = [r for r in _uresults if r.get("status") in ("invalid", "error")]
+                        if _uresults:
+                            print(f"Unified debug_token: {len(_uresults)} checked, {len(_invalid)} invalid/error")
+                        for _r in _invalid:
+                            _umsg = (f"⚠️ Unified token needs reconnect: @{_r.get('username','?')} "
+                                     f"({_r.get('status')}: {_r.get('error','?')}). "
+                                     f"Ask the client to /igconnect again.")
+                            print(_umsg)
+                            for _aid in app.bot_data.get("allowed_user_ids", []):
+                                try:
+                                    await app.bot.send_message(_aid, _umsg)
+                                except Exception:
+                                    pass
+                except Exception as _ue:
+                    print(f"Unified debug_token check exception: {_ue}")
             except Exception as _e:
                 import traceback; traceback.print_exc()
                 print(f"IGLogin refresh task exception: {_e}")
@@ -3204,10 +3353,26 @@ def build_application(bot_config):
         else:
             print("IGLogin refresh: job_queue unavailable; use /igrefresh manually")
 
-        # Cloudflare OAuth code poller - auto-fetches codes from Worker KV
+        # OAuth code poller - self-hosted relay (preferred) or legacy Cloudflare Worker.
+        _relay_url = os.environ.get("OAUTH_RELAY_URL", "").strip().rstrip("/")
+        _relay_bot = os.environ.get("OAUTH_BOT_ID", "").strip()
+        _relay_secret = os.environ.get("OAUTH_POLL_SECRET", "").strip()
+        _relay_legacy_cf = os.environ.get("OAUTH_RELAY_LEGACY_CF", "").strip().lower() in ("1", "true", "yes", "on")
         _cf_worker_url = os.environ.get("CF_OAUTH_WORKER_URL", "").strip().rstrip("/")
         _cf_poll_secret = os.environ.get("CF_OAUTH_POLL_SECRET", "").strip()
-        if _cf_worker_url and _cf_poll_secret:
+        if _relay_url and _relay_bot and _relay_secret and not _relay_legacy_cf:
+            _poll_base = _relay_url
+            _poll_auth = {"bot": _relay_bot, "secret": _relay_secret}
+            _poll_mode = "relay"
+        elif _cf_worker_url and _cf_poll_secret:
+            _poll_base = _cf_worker_url
+            _poll_auth = {"secret": _cf_poll_secret}
+            _poll_mode = "cf"
+        else:
+            _poll_base = None
+            _poll_auth = None
+            _poll_mode = None
+        if _poll_mode == "cf":
             async def _cf_oauth_poll_task(context=None):
                 import requests as _req
                 import json as _json
@@ -3249,20 +3414,74 @@ def build_application(bot_config):
                     _notify = True
                     _msg_lines = []
                     try:
-                        record = await asyncio.to_thread(_ig.exchange_code, _code)
-                        username = record.get("username", "?")
-                        user_id = record.get("user_id", "?")
-                        expires = record.get("expires_at", "?")[:10]
-                        _msg_lines.append(f"IG Login auto-connected: @{username}")
-                        _msg_lines.append(f"User ID: {user_id}")
-                        _msg_lines.append(f"Expires: {expires}")
-                        try:
-                            _cfg = {"model_name": username, "ig_user_id": user_id, "share_to_feed": True}
-                            accounts_mod.add_account(_json.dumps(_cfg))
-                            _msg_lines.append("Auto-added to bot accounts.")
-                        except Exception as _e:
-                            _msg_lines.append(f"Account add note: {_e}")
-                        print(f"CF poller: connected @{username} ({user_id})")
+                        if _state.startswith("u."):
+                            # Unified Login flow: route to the unified exchange.
+                            # Resolve which app generated this state via pending_oauth.
+                            # NOTE: pending_oauth is in-memory and is wiped on container
+                            # restart. If the state is missing there (restart happened
+                            # between /igconnect and the OAuth redirect), fall back to
+                            # the unified app (first INSTAGRAM_APPS entry with a
+                            # config_id) and exchange directly — the same path /igauth
+                            # uses. Without this fallback a post-restart redirect loops
+                            # forever as a "rejected" state: CF keeps redelivering it,
+                            # the poller keeps raising before consuming.
+                            _pending = app.bot_data.get("pending_oauth", {})
+                            _pinfo = _pending.get(_state)
+                            _apps_list = json.loads(os.environ.get("INSTAGRAM_APPS", "[]") or "[]")
+                            if _pinfo:
+                                _ai = _pinfo.get("app_idx", 0)
+                                if _ai < 0 or _ai >= len(_apps_list):
+                                    _ai = 0
+                                _a = _apps_list[_ai]
+                            else:
+                                # State not in pending_oauth (likely wiped by restart).
+                                # Fall back to the unified app (first with config_id).
+                                _a = next((_x for _x in _apps_list if _x.get("config_id")), None)
+                                if not _a:
+                                    raise RuntimeError(
+                                        f"unified state {_state[:16]} not in pending_oauth "
+                                        f"and no config_id app to fall back to"
+                                    )
+                                print(
+                                    f"CF poller: state {_state[:16]} not in pending_oauth "
+                                    f"(restart wipe?); falling back to unified app "
+                                    f"{_a.get('id')} for direct exchange."
+                                )
+                            _u_client = iglogin_mod.IGLoginClient(
+                                app_id=str(_a.get("id", "")),
+                                app_secret=_a.get("secret", ""),
+                                redirect_uri=os.environ.get("INSTAGRAM_REDIRECT_URI", ""),
+                                tokens_path=os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "iglogin_tokens.json"),
+                                config_id=_a.get("config_id", "") or os.environ.get("META_CONFIG_ID", ""),
+                            )
+                            _records = await asyncio.to_thread(_u_client.exchange_code_unified, _code)
+                            _msg_lines.append(f"Unified Login auto-connected ({len(_records)} account(s)):")
+                            for _r in _records:
+                                _un = _r.get("username", "?")
+                                _uid = _r.get("user_id", "?")
+                                _msg_lines.append(f"- @{_un} (uid {_uid})")
+                                try:
+                                    _cfg = {"model_name": _un, "ig_user_id": _uid, "share_to_feed": True}
+                                    accounts_mod.add_account(_json.dumps(_cfg))
+                                except Exception as _e:
+                                    _msg_lines.append(f"  (account add note: {_e})")
+                                print(f"CF poller: unified connected @{_un} ({_uid})")
+                            _pending.pop(_state, None)
+                        else:
+                            record = await asyncio.to_thread(_ig.exchange_code, _code)
+                            username = record.get("username", "?")
+                            user_id = record.get("user_id", "?")
+                            expires = record.get("expires_at", "?")[:10]
+                            _msg_lines.append(f"IG Login auto-connected: @{username}")
+                            _msg_lines.append(f"User ID: {user_id}")
+                            _msg_lines.append(f"Expires: {expires}")
+                            try:
+                                _cfg = {"model_name": username, "ig_user_id": user_id, "share_to_feed": True}
+                                accounts_mod.add_account(_json.dumps(_cfg))
+                                _msg_lines.append("Auto-added to bot accounts.")
+                            except Exception as _e:
+                                _msg_lines.append(f"Account add note: {_e}")
+                            print(f"CF poller: connected @{username} ({user_id})")
                     except Exception as _e:
                         _err_str = str(_e)
                         _msg_lines.append(f"OAuth exchange failed: {_err_str}")
@@ -3279,14 +3498,190 @@ def build_application(bot_config):
                         try:
                             _req.get(f"{_cf_worker_url}/consume",
                                      params={"secret": _cf_poll_secret, "id": _id}, timeout=10)
-                        except Exception:
-                            pass
+                        except Exception as _ce:
+                            # Log instead of swallowing: if /consume fails, CF keeps
+                            # redelivering the same entry and the poller loops on it.
+                            print(f"CF poller: /consume FAILED for id={_id}: {_ce}")
 
             app.bot_data["_cf_oauth_poll_task"] = _cf_oauth_poll_task
             # On-demand mode: poller starts only via /igconnect, auto-stops after 15 min
-            print(f"CF OAuth poller: on-demand mode ({_cf_worker_url}/pending, triggered by /igconnect)")
+            print(f"OAuth poller: cf mode ({_cf_worker_url}/pending, triggered by /igconnect)")
+        elif _poll_mode == "relay":
+            _relay_internal = os.environ.get("OAUTH_RELAY_INTERNAL_URL", "http://oauth-relay:8080").strip().rstrip("/")
+            try:
+                _poll_interval = float(os.environ.get("OAUTH_POLL_INTERVAL", "5") or 5)
+            except Exception:
+                _poll_interval = 5.0
+            _state_dir = os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state")
+            _poller_state_path = os.path.join(_state_dir, "relay_poller.json")
+            _mock_flag_path = os.path.join(_state_dir, "relay_mock_meta")
+
+            def _load_poller_state():
+                try:
+                    with open(_poller_state_path) as _f:
+                        return json.load(_f) or {}
+                except Exception:
+                    return {}
+
+            _pst = _load_poller_state()
+            app.bot_data["relay_poller_path"] = _poller_state_path
+            app.bot_data["relay_poller_paused"] = bool(_pst.get("paused", False))
+            app.bot_data.setdefault("relay_seen_ids", {})
+            app.bot_data.setdefault("relay_status", {"last_poll": 0, "last_success": 0, "last_error": None, "pending": 0, "backoff": 0, "next_allowed": 0})
+
+            async def _relay_notify(_text):
+                for _aid in app.bot_data.get("allowed_user_ids", []):
+                    try:
+                        await app.bot.send_message(_aid, _text)
+                    except Exception:
+                        pass
+
+            def _relay_flow(_state):
+                _p = _state.split(".")
+                if len(_p) == 4:
+                    return _p[1]
+                if _state.startswith("u."):
+                    return "u"
+                return "c"
+
+            async def _relay_handle(_req, _entry):
+                _id = _entry.get("id")
+                _payload = _entry.get("code", "")
+                if "::" in _payload:
+                    _code, _state = _payload.split("::", 1)
+                else:
+                    _code, _state = _payload, ""
+                _seen = app.bot_data["relay_seen_ids"]
+                _info = _seen.setdefault(_id, {"attempts": 0, "done": False})
+                if _info.get("done"):
+                    return
+                _flow = _relay_flow(_state)
+                _mock = os.path.exists(_mock_flag_path)
+                try:
+                    if _flow == "u":
+                        _pending = app.bot_data.get("pending_oauth", {})
+                        _pinfo = _pending.get(_state)
+                        _apps_list = json.loads(os.environ.get("INSTAGRAM_APPS", "[]") or "[]")
+                        if _pinfo:
+                            _ai = _pinfo.get("app_idx", 0)
+                            if _ai < 0 or _ai >= len(_apps_list):
+                                _ai = 0
+                            _a = _apps_list[_ai]
+                        else:
+                            _a = next((_x for _x in _apps_list if _x.get("config_id")), None)
+                            if not _a:
+                                raise RuntimeError("unified state not in pending_oauth and no config_id app")
+                        _u_client = iglogin_mod.IGLoginClient(
+                            app_id=str(_a.get("id", "")),
+                            app_secret=_a.get("secret", ""),
+                            redirect_uri=os.environ.get("INSTAGRAM_REDIRECT_URI", ""),
+                            tokens_path=os.path.join(os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "iglogin_tokens.json"),
+                            config_id=_a.get("config_id", "") or os.environ.get("META_CONFIG_ID", ""),
+                        )
+                        if _mock:
+                            _records = [{"user_id": "999000001", "username": "zzmock_unified", "kind": "unified"}]
+                        else:
+                            _records = await asyncio.to_thread(_u_client.exchange_code_unified, _code)
+                        _names = []
+                        for _r in _records:
+                            _un = _r.get("username", "?")
+                            _uid = _r.get("user_id", "?")
+                            _names.append("@" + str(_un) + " (" + str(_uid) + ")")
+                            try:
+                                accounts_mod.add_account(json.dumps({"model_name": _un, "ig_user_id": _uid, "share_to_feed": True}))
+                            except Exception as _e:
+                                log.warning("relay poller: add_account note: %s", _redact(_e))
+                        _pending.pop(_state, None)
+                        await _relay_notify("IG connected (unified): " + ", ".join(_names))
+                        log.info("relay poller: unified connected %s", ", ".join(_names))
+                    else:
+                        _igc = app.bot_data.get("iglogin")
+                        if _igc is None:
+                            raise RuntimeError("no iglogin client")
+                        if _mock:
+                            _record = {"user_id": "999000002", "username": "zzmock_classic", "expires_at": "2027-01-01T00:00:00"}
+                        else:
+                            _record = await asyncio.to_thread(_igc.exchange_code, _code)
+                        _un = _record.get("username", "?")
+                        _uid = _record.get("user_id", "?")
+                        try:
+                            accounts_mod.add_account(json.dumps({"model_name": _un, "ig_user_id": _uid, "share_to_feed": True}))
+                        except Exception as _e:
+                            log.warning("relay poller: add_account note: %s", _redact(_e))
+                        await _relay_notify("IG connected (classic): @" + str(_un) + " (" + str(_uid) + ")")
+                        log.info("relay poller: classic connected @%s (%s)", _un, _uid)
+                    _info["done"] = True
+                    try:
+                        _req.get(_relay_internal + "/consume", params=dict(_poll_auth, id=_id), timeout=10)
+                    except Exception:
+                        pass
+                except Exception as _e:
+                    _info["attempts"] += 1
+                    _msg = "exchange failed: " + _redact(_e)
+                    app.bot_data["relay_status"]["last_error"] = _msg
+                    log.warning("relay poller: id=%s %s (attempt %d)", _id, _msg, _info["attempts"])
+                    if _info["attempts"] >= 3:
+                        _info["done"] = True
+                        try:
+                            _req.get(_relay_internal + "/consume", params=dict(_poll_auth, id=_id), timeout=10)
+                        except Exception:
+                            pass
+                        await _relay_notify("OAuth failed (flow " + str(_flow) + "): " + _msg)
+
+            async def _relay_poll_tick(context=None):
+                if app.bot_data.get("relay_poller_paused"):
+                    return
+                import requests as _req
+                import time as _time
+                _st = app.bot_data["relay_status"]
+                _now = _time.time()
+                if _now < _st.get("next_allowed", 0):
+                    return
+                _st["last_poll"] = _now
+                try:
+                    _r = _req.get(_relay_internal + "/pending", params=dict(_poll_auth), timeout=10)
+                    _r.raise_for_status()
+                    _pend = _r.json()
+                    if not isinstance(_pend, list):
+                        raise ValueError("pending not a list")
+                except Exception as _e:
+                    _st["backoff"] = min(max(1, (_st.get("backoff") or 1) * 2), 60)
+                    _st["next_allowed"] = _now + _st["backoff"]
+                    _st["last_error"] = "relay fetch failed: " + _redact(_e)
+                    log.warning("relay poller: fetch failed (backoff %ss): %s", _st["backoff"], _redact(_e))
+                    return
+                _st["backoff"] = 0
+                _st["next_allowed"] = 0
+                _st["last_success"] = _now
+                _st["pending"] = len(_pend)
+                for _entry in _pend:
+                    if not isinstance(_entry, dict):
+                        continue
+                    try:
+                        await _relay_handle(_req, _entry)
+                    except Exception as _e:
+                        log.warning("relay poller: handler error: %s", _redact(_e))
+
+            async def _relay_supervisor(context=None):
+                if app.bot_data.get("relay_poller_paused"):
+                    return
+                try:
+                    _names = {_j.name for _j in app.job_queue.jobs()}
+                except Exception:
+                    _names = set()
+                if "relay_poll" not in _names:
+                    app.job_queue.run_repeating(_relay_poll_tick, interval=_poll_interval, first=2, name="relay_poll")
+                    log.warning("relay poller: restarted by supervisor")
+
+            app.bot_data["_relay_poll_tick"] = _relay_poll_tick
+            if hasattr(app, "job_queue") and app.job_queue is not None:
+                app.job_queue.run_repeating(_relay_poll_tick, interval=_poll_interval, first=2, name="relay_poll")
+                app.job_queue.run_repeating(_relay_supervisor, interval=30, first=15, name="relay_supervisor")
+                print("OAuth poller: relay ALWAYS-ON (%s/pending every %ss, paused=%s)" % (_relay_internal, _poll_interval, app.bot_data["relay_poller_paused"]))
+            else:
+                print("OAuth poller: relay mode but job_queue unavailable")
         else:
-            print("CF OAuth poller: CF_OAUTH_WORKER_URL or CF_OAUTH_POLL_SECRET not set, skipping")
+            print("OAuth poller: neither OAUTH_RELAY_URL nor CF_OAUTH_WORKER_URL configured, skipping")
     else:
         app.bot_data["iglogin"] = None
         app.bot_data["_iglogin_refresh_task"] = None
@@ -3311,11 +3706,13 @@ def build_application(bot_config):
                 _post_jobs = [j for j in _s.scheduler.get_jobs()
                               if (j.id or "").startswith("post_")]
                 if _s and len(_post_jobs) == 0 and loop_mod.is_active():
-                    # V4.3: also verify queue actually done (APScheduler count can lie after restart)
+                    # V4.4: give the just-fired post's status write a moment to land, then re-check.
+                    import asyncio as _aio
+                    await _aio.sleep(2)
                     _st = sched_mod.load_state() or {}
                     _pending_left = sum(1 for it in _st.get("queue", []) if it.get("status") not in ("posted","failed","cleared"))
                     if _pending_left > 0:
-                        pass  # queue still has work; skip trigger
+                        pass
                     else:
                         await _trigger_loop_iteration(app)
             except Exception:
@@ -3365,6 +3762,7 @@ def build_application(bot_config):
     app.add_handler(CommandHandler("iglogintokens", cmd_iglogintokens))
     app.add_handler(CommandHandler("igconnectstop", cmd_igconnectstop))
     app.add_handler(CommandHandler("igconnectstatus", cmd_igconnectstatus))
+    app.add_handler(CommandHandler("igconnectstart", cmd_igconnectstart))
     app.add_handler(CommandHandler("igsetproxy", cmd_igsetproxy))
     app.add_handler(CommandHandler("igclearproxy", cmd_igclearproxy))
     app.add_handler(CommandHandler("igproxies", cmd_igproxies))

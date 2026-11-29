@@ -411,7 +411,14 @@ class CampaignScheduler:
             log.exception(f"Post callback raised for item {queue_item_id}")
 
     def clear_all_jobs(self):
+        # Cancel campaign/post jobs only. Preserve infrastructure jobs whose
+        # loss would break the bot — notably the insights_poller
+        # (followers-cache refresher). /igqueueclear and /igcampaign's residue
+        # auto-clear only intend to wipe post_*/resume_*/loop_* campaign jobs;
+        # wiping insights_poller froze the followers cache (bug 2026-11-19).
         for job in list(self.scheduler.get_jobs()):
+            if job.id == "insights_poller":
+                continue
             try:
                 job.remove()
             except Exception:

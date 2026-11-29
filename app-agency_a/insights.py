@@ -193,12 +193,15 @@ def refresh_all(accounts, default_token, with_views_fn=None):
     except Exception:
         iglogin = {}
     IG_BASE = "https://graph.instagram.com/v22.0"
+    UNIFIED_BASE = f"https://graph.facebook.com/{os.environ.get('GRAPH_VERSION', 'v27.0')}"
     for acc in accounts:
         ig_id = str(acc["ig_user_id"])
         rec = iglogin.get(ig_id)
         if rec and rec.get("access_token"):
             token = rec["access_token"]
-            base = IG_BASE
+            # Unified tokens (kind=unified) live on graph.facebook.com;
+            # classic IG Login tokens (kind=classic or absent) on graph.instagram.com.
+            base = UNIFIED_BASE if rec.get("kind") == "unified" else IG_BASE
         else:
             token = acc.get("ig_access_token") or default_token
             base = None  # use default FB Login base
@@ -295,13 +298,14 @@ def get_all_accounts_followers(accounts, default_token: str):
     except Exception:
         iglogin = {}
     IG_BASE = "https://graph.instagram.com/v22.0"
+    UNIFIED_BASE = f"https://graph.facebook.com/{_os.environ.get('GRAPH_VERSION', 'v27.0')}"
     for acc in accounts:
         ig_id = str(acc.get("ig_user_id", ""))
         name = acc.get("model_name", "?")
         rec = iglogin.get(ig_id)
         if rec and rec.get("access_token"):
             token = rec["access_token"]
-            base = IG_BASE
+            base = UNIFIED_BASE if rec.get("kind") == "unified" else IG_BASE
         else:
             token = acc.get("ig_access_token") or default_token
             base = None
@@ -347,6 +351,7 @@ def update_followers_cache(accounts, default_token):
     except Exception:
         iglogin = {}
     IG_BASE = "https://graph.instagram.com/v22.0"
+    UNIFIED_BASE = f"https://graph.facebook.com/{os.environ.get('GRAPH_VERSION', 'v27.0')}"
     updated = 0
     now = _dt.now(_tz.utc).isoformat()
     for acc in accounts:
@@ -355,7 +360,7 @@ def update_followers_cache(accounts, default_token):
         rec = iglogin.get(ig_id)
         if rec and rec.get("access_token"):
             token = rec["access_token"]
-            base = IG_BASE
+            base = UNIFIED_BASE if rec.get("kind") == "unified" else IG_BASE
         else:
             token = acc.get("ig_access_token") or default_token
             base = None

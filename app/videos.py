@@ -25,6 +25,28 @@ def add_source_video(local_input_path):
     new_name = f"src_{uuid.uuid4().hex}.mp4"
     new_path = os.path.join(SOURCES_DIR, new_name)
     shutil.move(local_input_path, new_path)
+
+    # Keep source_items.local_path in sync with the moved file so
+    # get_remote_id_for_local_path() resolves the remote_id for the
+    # processed source path. Without this, posted_videos.remote_id is
+    # recorded empty and the per-account dedup (scheduler.build_queue +
+    # bot_worker.record_posted_video) is silently disabled, allowing the
+    # same source video to be re-posted to an account after a queue
+    # rebuild / FRESH_CONTENT_RESET.
+    try:
+        import sqlite3 as _sq3_av
+        _sdb = os.path.join(DATA_DIR, "state", "sources.db")
+        if os.path.exists(_sdb):
+            _c = _sq3_av.connect(_sdb)
+            _c.execute(
+                "UPDATE source_items SET local_path=? WHERE local_path=?",
+                (new_path, local_input_path),
+            )
+            _c.commit()
+            _c.close()
+    except Exception:
+        log.debug("add_source_video: source_items local_path sync skipped")
+
     return new_path
 
 

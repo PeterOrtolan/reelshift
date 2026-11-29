@@ -93,6 +93,7 @@ async def run_bot():
             id="insights_poller",
             replace_existing=True,
             next_run_time=datetime.now(),
+            misfire_grace_time=600,  # 10 min grace (interval is 1h) — a busy event loop can't starve the poller
         )
         log.info("Insights poller registered: every 6 hours")
     except Exception as e:

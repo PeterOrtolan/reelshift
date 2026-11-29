@@ -27,3 +27,11 @@ def run_refresh(default_token: str):
         log.info(f"Background refresh complete: {total} posts across {len(accounts)} accounts")
     except Exception as e:
         log.exception(f"Background refresh failed: {e}")
+
+    # Also refresh followers cache (piggybacks on 6-hourly refresh)
+    # Ported from app-agency_a so /followers has data to show.
+    try:
+        insights_mod.init_account_stats()
+        insights_mod.update_followers_cache(accounts, default_token)
+    except Exception as e:
+        log.error(f"Followers cache refresh failed: {e}")
