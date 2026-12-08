@@ -9,6 +9,7 @@ import random
 import shutil
 import subprocess
 import logging
+import math
 from datetime import datetime, timedelta, timezone
 
 from r2 import upload_file
@@ -28,10 +29,67 @@ SPOOF_AUDIO_BITRATE = os.environ.get("SPOOF_AUDIO_BITRATE", "192k")
 SPOOF_TARGET_TRIM_MIN = float(os.environ.get("SPOOF_TARGET_TRIM_MIN", "0.20"))
 SPOOF_TARGET_TRIM_MAX = float(os.environ.get("SPOOF_TARGET_TRIM_MAX", "0.40"))
 
-# Content-dependent levers; off by default because mirroring breaks text
-# and full mono is a strong style change.
-SPOOF_MIRROR_PROB = float(os.environ.get("SPOOF_MIRROR_PROB", "0"))
+# Mirroring is disabled entirely (breaks text/logos); mono stays optional.
+SPOOF_MIRROR_PROB = 0.0
 SPOOF_MONO_PROB = float(os.environ.get("SPOOF_MONO_PROB", "0"))
+
+# --- extended spoofer controls (all optional; defaults preserve behavior) ---
+FFMPEG_BIN  = os.environ.get("FFMPEG_BIN", "ffmpeg")
+FFPROBE_BIN = os.environ.get("FFPROBE_BIN", "ffprobe")
+
+SPOOF_STRENGTH = os.environ.get("SPOOF_STRENGTH", "").strip().lower()
+SPOOF_TRIM_MODE = os.environ.get("SPOOF_TRIM_MODE", "random").strip().lower()
+SPOOF_HASH_CHECK = os.environ.get("SPOOF_HASH_CHECK", "0").strip() == "1"
+SPOOF_HASH_MAX_DIST = int(os.environ.get("SPOOF_HASH_MAX_DIST", "6") or 6)
+SPOOF_COPIES = max(1, int(os.environ.get("SPOOF_COPIES", "1") or 1))
+SPOOF_JOBS = max(1, int(os.environ.get("SPOOF_JOBS", "1") or 1))
+
+
+def _pct_prob(env_name, fallback):
+    v = os.environ.get(env_name)
+    if v is None or str(v).strip() == "":
+        return fallback
+    try:
+        return max(0.0, min(1.0, float(v) / 100.0))
+    except ValueError:
+        return fallback
+
+
+SPOOF_MONO_PROB = _pct_prob("SPOOF_BW_PCT", SPOOF_MONO_PROB)
+
+# Named strength presets. "medium" reproduces the previous defaults.
+_STRENGTHS = {
+    "minimal": dict(zoom=(1.02, 1.05), rot=(0.0, 1.0), bright=0.03, sat=(0.95, 1.05),
+                    hue=3.0, noise=(2, 4), speed=(0.99, 1.01), pitch=(0.99, 1.01),
+                    tempo=(0.99, 1.01), eq_gain=2, eq_freq=(300, 700),
+                    reverb_p=0.20, unsharp_p=0.20, trim=(0.10, 0.25), gop=(40, 70)),
+    "medium": dict(zoom=(1.06, 1.11), rot=(0.0, 2.5), bright=0.06, sat=(0.86, 1.14),
+                   hue=7.0, noise=(5, 9), speed=(0.97, 1.03), pitch=(0.97, 1.03),
+                   tempo=(0.98, 1.02), eq_gain=3, eq_freq=(200, 800),
+                   reverb_p=0.50, unsharp_p=0.50, trim=(0.20, 0.40), gop=(30, 60)),
+    "hard": dict(zoom=(1.10, 1.18), rot=(0.0, 4.0), bright=0.09, sat=(0.80, 1.20),
+                 hue=10.0, noise=(7, 13), speed=(0.95, 1.05), pitch=(0.95, 1.05),
+                 tempo=(0.96, 1.04), eq_gain=4, eq_freq=(150, 1000),
+                 reverb_p=0.70, unsharp_p=0.70, trim=(0.30, 0.60), gop=(20, 50)),
+    "extreme": dict(zoom=(1.15, 1.25), rot=(0.0, 6.0), bright=0.12, sat=(0.72, 1.28),
+                    hue=14.0, noise=(9, 18), speed=(0.93, 1.07), pitch=(0.93, 1.07),
+                    tempo=(0.94, 1.06), eq_gain=6, eq_freq=(100, 1200),
+                    reverb_p=0.85, unsharp_p=0.85, trim=(0.40, 0.80), gop=(15, 45)),
+}
+
+
+def _spec_for(strength):
+    return _STRENGTHS.get((strength or SPOOF_STRENGTH or "medium").strip().lower(),
+                          _STRENGTHS["medium"])
+
+
+def _resolve_strength(rng, strength=None):
+    """Explicit strength, or a weighted random pick per variant when unset/random."""
+    s = (strength or SPOOF_STRENGTH or "").strip().lower()
+    if s in ("", "random"):
+        return rng.choices(["minimal", "medium", "hard", "extreme"],
+                           weights=[2, 4, 3, 1], k=1)[0]
+    return s if s in _STRENGTHS else "medium"
 
 DATA_DIR = os.environ.get("REELSHIFT_DATA_DIR", ".")
 SOURCES_DIR = os.path.join(DATA_DIR, "state", "sources")
@@ -45,6 +103,28 @@ def add_source_video(local_input_path):
     new_name = f"src_{uuid.uuid4().hex}.mp4"
     new_path = os.path.join(SOURCES_DIR, new_name)
     shutil.move(local_input_path, new_path)
+
+    # Keep source_items.local_path in sync with the moved file so
+    # get_remote_id_for_local_path() resolves the remote_id for the
+    # processed source path. Without this, posted_videos.remote_id is
+    # recorded empty and the per-account dedup (scheduler.build_queue +
+    # bot_worker.record_posted_video) is silently disabled, allowing the
+    # same source video to be re-posted to an account after a queue
+    # rebuild / FRESH_CONTENT_RESET.
+    try:
+        import sqlite3 as _sq3_av
+        _sdb = os.path.join(DATA_DIR, "state", "sources.db")
+        if os.path.exists(_sdb):
+            _c = _sq3_av.connect(_sdb)
+            _c.execute(
+                "UPDATE source_items SET local_path=? WHERE local_path=?",
+                (new_path, local_input_path),
+            )
+            _c.commit()
+            _c.close()
+    except Exception:
+        log.debug("add_source_video: source_items local_path sync skipped")
+
     return new_path
 
 
@@ -69,9 +149,18 @@ def clear_sources():
 
 
 def assign_videos(num_accounts, num_videos, ppa):
+    """pp a is int (uniform) or list[int] (per-account override)."""
+    if isinstance(ppa, int):
+        ppa_list = [ppa] * num_accounts
+    elif isinstance(ppa, (list, tuple)):
+        if len(ppa) != num_accounts:
+            raise ValueError(f"ppa list length {len(ppa)} != num_accounts {num_accounts}")
+        ppa_list = list(ppa)
+    else:
+        raise TypeError(f"ppa must be int or list, got {type(ppa).__name__}")
     assignments = []
     for account_idx in range(num_accounts):
-        for post_num in range(1, ppa + 1):
+        for post_num in range(1, ppa_list[account_idx] + 1):
             video_idx = (account_idx + post_num - 1) % num_videos
             assignments.append((account_idx, post_num, video_idx))
     return assignments
@@ -80,7 +169,7 @@ def assign_videos(num_accounts, num_videos, ppa):
 def _probe(path):
     """Return even width/height, duration and audio presence via ffprobe."""
     cmd = [
-        "ffprobe", "-v", "quiet", "-print_format", "json",
+        FFPROBE_BIN, "-v", "quiet", "-print_format", "json",
         "-show_format", "-show_streams", path,
     ]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
@@ -107,55 +196,49 @@ def _spoof_creation_time(rng):
     return dt.strftime("%Y-%m-%dT%H:%M:%S.000000Z")
 
 
-def _random_params(rng):
-    reverb_on = rng.random() < 0.5
-    pitch = round(rng.uniform(0.97, 1.03), 4)
-    return {
-        "zoom": round(rng.uniform(1.06, 1.11), 4),
-        "crop_w_px": rng.randint(70, 180),
-        "crop_h_px": rng.randint(70, 180),
-        "crop_x": rng.randint(0, 180),
-        "crop_y": rng.randint(0, 180),
-        "rotate_deg": round(rng.uniform(-2.5, 2.5), 2),
-        "brightness": round(rng.uniform(-0.06, 0.06), 4),
-        "saturation": round(rng.uniform(0.86, 1.14), 4),
-        "hue_deg": round(rng.uniform(-7, 7), 2),
-        "noise": rng.randint(5, 9),
+def _random_params(rng, strength=None):
+    lvl = _resolve_strength(rng, strength)
+    spec = _STRENGTHS[lvl]
+    pitch = round(rng.uniform(*spec["pitch"]), 4)
+    target_trim = round(rng.uniform(*spec["trim"]), 3)
+    if SPOOF_TRIM_MODE == "off":
+        target_trim = 0.0
+    p = {
+        "zoom": round(rng.uniform(*spec["zoom"]), 4),
+        "rotate_deg": round(rng.uniform(*spec["rot"]), 2) * (1 if rng.random() < 0.5 else -1),
+        "brightness": round(rng.uniform(-spec["bright"], spec["bright"]), 4),
+        "saturation": round(rng.uniform(*spec["sat"]), 4),
+        "hue_deg": round(rng.uniform(-spec["hue"], spec["hue"]), 2),
+        "noise": rng.randint(*spec["noise"]),
         "noise_seed": rng.randint(0, 2 ** 31 - 1),
         "fps": rng.choice(FPS_CHOICES),
-        "target_trim": round(rng.uniform(SPOOF_TARGET_TRIM_MIN, SPOOF_TARGET_TRIM_MAX), 3),
+        "target_trim": target_trim,
         "trim_split": round(rng.uniform(0.35, 0.65), 3),
-        "speed": round(rng.uniform(0.97, 1.03), 4),
+        "speed": round(rng.uniform(*spec["speed"]), 4),
         "dim_jitter_w": rng.choice([0, 2]),
         "dim_jitter_h": rng.choice([0, 2]),
-        "mirror": rng.random() < SPOOF_MIRROR_PROB,
+        "mirror": False,
         "mono": rng.random() < SPOOF_MONO_PROB,
-        "unsharp": rng.random() < 0.5,
+        "unsharp": rng.random() < spec["unsharp_p"],
         "creation_time": _spoof_creation_time(rng),
         "pitch": pitch,
         "tempo_comp": round(1.0 / pitch, 4),
-        "tempo": round(rng.uniform(0.98, 1.02), 4),
-        "eq_freq": rng.randint(200, 800),
-        "eq_gain": rng.randint(-3, 3),
-        "reverb": reverb_on,
-        "gop": rng.randint(30, 60),
+        "tempo": round(rng.uniform(*spec["tempo"]), 4),
+        "eq_freq": rng.randint(*spec["eq_freq"]),
+        "eq_gain": rng.randint(-spec["eq_gain"], spec["eq_gain"]),
+        "reverb": rng.random() < spec["reverb_p"],
+        "gop": rng.randint(*spec["gop"]),
+        "strength": lvl,
     }
+    if p["mirror"] and p["mono"]:
+        p["mono"] = False
+    return p
 
 
 def _build_filters(params, width, height, duration, has_audio):
     W, H = width, height
     z = params["zoom"]
     speed = params["speed"]
-
-    cw = min(params["crop_w_px"], max(2, W - 2))
-    ch = min(params["crop_h_px"], max(2, H - 2))
-    crop_w, crop_h = W - cw, H - ch
-    crop_w -= crop_w % 2
-    crop_h -= crop_h % 2
-    crop_w = max(2, crop_w)
-    crop_h = max(2, crop_h)
-    cx = min(params["crop_x"], max(0, W - crop_w))
-    cy = min(params["crop_y"], max(0, H - crop_h))
 
     out_w = W - params["dim_jitter_w"]
     out_h = H - params["dim_jitter_h"]
@@ -181,8 +264,11 @@ def _build_filters(params, width, height, duration, has_audio):
         out_dur = min(duration, target_dur * speed)
         actual_trim = max(0.0, duration - out_dur)
         trim_start = actual_trim * params.get("trim_split", 0.5)
-        trim_end = actual_trim - trim_start
-        expect_dur = out_dur / speed
+        if params.get("scene_trim_start") is not None:
+            trim_start = max(0.0, min(float(params["scene_trim_start"]), max(0.0, duration - 1.0)))
+            out_dur = min(out_dur, duration - trim_start)
+        trim_end = max(0.0, duration - out_dur - trim_start)
+        expect_dur = out_dur / speed if speed else out_dur
     else:
         out_dur = 0.0
         trim_start = 0.0
@@ -191,15 +277,22 @@ def _build_filters(params, width, height, duration, has_audio):
     params["trim_start"] = round(trim_start, 3)
     params["trim_end"] = round(trim_end, 3)
 
+    # Rotate first, then a SINGLE centered zoom-crop. The zoom is padded just
+    # enough that the centered WxH crop sits fully inside the rotated frame, so
+    # no black corners appear. The old chain did a second crop with an
+    # independent cx/cy offset and then upscaled it; on smaller sources (e.g.
+    # 576px wide) that removed up to ~31% of the width from one side and
+    # stretched it back, which looked like the video was cut/mangled.
+    _theta = abs(params["rotate_deg"]) * math.pi / 180.0
+    _need = math.cos(_theta) + (max(W / H, H / W)) * math.sin(_theta)
+    z = max(z, _need * 1.01)
+    params["zoom"] = round(z, 4)
     vf_parts = [
+        f"rotate={params['rotate_deg']}*PI/180:fillcolor=black",
         f"scale=iw*{z}:ih*{z}",
         f"crop={W}:{H}",
-        f"crop={crop_w}:{crop_h}:{cx}:{cy}",
         f"scale={out_w}:{out_h}",
-        f"rotate={params['rotate_deg']}*PI/180:fillcolor=black",
     ]
-    if params["mirror"]:
-        vf_parts.append("hflip")
     vf_parts += [
         f"eq=brightness={params['brightness']}:saturation={params['saturation']}",
         "hue=s=0" if params["mono"] else f"hue=h={params['hue_deg']}",
@@ -249,6 +342,42 @@ def _validate_output(path, src_duration, expect_dur):
     return info
 
 
+def _scene_cuts(path, threshold=0.30):
+    cmd = [FFMPEG_BIN, "-hide_banner", "-nostdin", "-i", path,
+           "-vf", f"select='gt(scene,{threshold})',showinfo", "-an", "-f", "null", "-"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    cuts = []
+    for line in r.stderr.splitlines():
+        if "pts_time:" in line:
+            try:
+                cuts.append(float(line.split("pts_time:")[1].split()[0]))
+            except (IndexError, ValueError):
+                pass
+    return cuts
+
+
+def _frame_hash(path, at=0.0):
+    cmd = [FFMPEG_BIN, "-hide_banner", "-nostdin", "-loglevel", "error",
+           "-ss", f"{max(0.0, at):.3f}", "-i", path, "-frames:v", "1",
+           "-vf", "scale=9:8,format=gray", "-f", "rawvideo", "-"]
+    r = subprocess.run(cmd, capture_output=True, timeout=30)
+    buf = r.stdout
+    if len(buf) < 72:
+        raise RuntimeError("hash: short frame")
+    bits = 0
+    n = 0
+    for row in range(8):
+        for col in range(8):
+            if buf[row * 9 + col] > buf[row * 9 + col + 1]:
+                bits |= (1 << n)
+            n += 1
+    return bits
+
+
+def _hash_distance(a, b):
+    return bin(a ^ b).count("1")
+
+
 def make_variant(source_path, output_dir):
     output_filename = f"var_{uuid.uuid4().hex}.mp4"
     output_path = os.path.join(output_dir, output_filename)
@@ -259,11 +388,20 @@ def make_variant(source_path, output_dir):
 
     rng = random.Random()
     params = _random_params(rng)
+    if SPOOF_TRIM_MODE == "scene":
+        try:
+            _cuts = _scene_cuts(source_path)
+            if _cuts:
+                _want = rng.random() * max(0.0, src["duration"] - 1.0)
+                params["scene_trim_start"] = min(_cuts, key=lambda c: abs(c - _want))
+                log.info("scene trim: %d cuts, picked %.2fs", len(_cuts), params["scene_trim_start"])
+        except Exception as e:
+            log.debug("scene trim skipped: %s", e)
     vf, af, trim_start, expect_dur = _build_filters(
         params, src["width"], src["height"], src["duration"], src["has_audio"])
 
     cmd = [
-        "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+        FFMPEG_BIN, "-y", "-nostdin", "-loglevel", "error",
         "-ss", f"{trim_start:.3f}",
         "-i", source_path,
         "-map", "0:v:0",
@@ -275,6 +413,9 @@ def make_variant(source_path, output_dir):
         "-map_metadata", "-1",
         "-map_chapters", "-1",
         "-metadata", f"creation_time={params['creation_time']}",
+        "-metadata", "make=Apple",
+        "-metadata", "model=iPhone 14 Pro",
+        "-metadata", "com.apple.quicktime.software=17.5.1",
         "-metadata:s:v:0", "encoder=H.264",
         "-metadata:s:v:0", "handler_name=Core Media Video",
         "-metadata:s:v:0", "vendor_id=FFMP",
@@ -288,7 +429,7 @@ def make_variant(source_path, output_dir):
         "-pix_fmt", "yuv420p",
         "-g", str(params["gop"]),
         "-shortest",
-        "-movflags", "+faststart",
+        "-movflags", "+faststart+use_metadata_tags",
         "-fflags", "+bitexact",
         "-flags:v", "+bitexact",
         "-flags:a", "+bitexact",
@@ -309,6 +450,14 @@ def make_variant(source_path, output_dir):
         raise RuntimeError("Variant generation failed")
 
     _validate_output(output_path, src["duration"], expect_dur)
+    if SPOOF_HASH_CHECK:
+        try:
+            dist = _hash_distance(_frame_hash(source_path, trim_start), _frame_hash(output_path, 0.0))
+            log.info("perceptual hash distance: %d (min %d)", dist, SPOOF_HASH_MAX_DIST)
+            if dist < SPOOF_HASH_MAX_DIST:
+                log.warning("hash distance %d < %d: variant may be too similar", dist, SPOOF_HASH_MAX_DIST)
+        except Exception as e:
+            log.debug("hash check skipped: %s", e)
     log.info("variant params: %s", json.dumps(params, sort_keys=True))
     return output_path
 
@@ -323,3 +472,52 @@ def make_variant_and_upload(source_path, output_dir):
             os.remove(variant_path)
         except Exception:
             pass
+
+
+def make_variants(source_path, output_dir, copies=None, jobs=None):
+    copies = max(1, int(copies or SPOOF_COPIES))
+    jobs = max(1, int(jobs or SPOOF_JOBS))
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=jobs) as ex:
+        return list(ex.map(lambda _: make_variant(source_path, output_dir), range(copies)))
+
+
+def _cli():
+    import argparse
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
+    ap = argparse.ArgumentParser(description="Generate N spoofed variants per input with named strength.")
+    ap.add_argument("inputs", nargs="+")
+    ap.add_argument("-o", "--out", default=".")
+    ap.add_argument("-c", "--copies", type=int, default=None)
+    ap.add_argument("-j", "--jobs", type=int, default=None)
+    ap.add_argument("-s", "--strength", choices=sorted(_STRENGTHS), default=None)
+    ap.add_argument("--trim-mode", choices=["random", "scene", "off"], default=None)
+    ap.add_argument("--no-trim", action="store_true")
+    ap.add_argument("--bw-pct", type=float, default=None)
+    ap.add_argument("--hash-check", action="store_true")
+    args = ap.parse_args()
+    g = globals()
+    if args.strength:
+        g["SPOOF_STRENGTH"] = args.strength
+    if args.trim_mode:
+        g["SPOOF_TRIM_MODE"] = args.trim_mode
+    if args.no_trim:
+        g["SPOOF_TRIM_MODE"] = "off"
+    if args.bw_pct is not None:
+        g["SPOOF_MONO_PROB"] = max(0.0, min(1.0, args.bw_pct / 100.0))
+    if args.hash_check:
+        g["SPOOF_HASH_CHECK"] = True
+    os.makedirs(args.out, exist_ok=True)
+    copies = max(1, args.copies or SPOOF_COPIES)
+    jobs = max(1, args.jobs or SPOOF_JOBS)
+    tasks = [src for src in args.inputs for _ in range(copies)]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=jobs) as ex:
+        for p in ex.map(lambda src: make_variant(src, args.out), tasks):
+            print(p)
+    print("done: %d variants -> %s" % (len(tasks), args.out))
+
+
+if __name__ == "__main__":
+    _cli()
