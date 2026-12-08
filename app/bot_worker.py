@@ -610,7 +610,18 @@ async def cmd_igcampaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _accounts_list_for_ppa = accounts_mod.list_accounts()
     _per_account_ppa = [(a.get("ppa") or _ppa_for_pull) for a in _accounts_list_for_ppa]
     _has_ppa_overrides = any(a.get("ppa") for a in _accounts_list_for_ppa)
-    if _ppa_for_pull and (os.getenv("SKIP_VARIANTS") == "1" or os.getenv("UNIQUE_CONTENT_PER_ACCOUNT") == "1"):
+    # Explicit pool size for recycled-source campaigns (e.g. 63 videos
+    # reused across 66 accounts x 5 PPA). Takes precedence over the
+    # unique-content pull count so we do not download 330 copies.
+    _pull_override = 0
+    try:
+        _pull_override = int((source_cfg or {}).get("pull_count") or 0)
+    except (TypeError, ValueError):
+        _pull_override = 0
+    if _pull_override > 0:
+        videos_to_pull = _pull_override
+        log.info(f"source_config pull_count: pulling {videos_to_pull} videos")
+    elif _ppa_for_pull and (os.getenv("SKIP_VARIANTS") == "1" or os.getenv("UNIQUE_CONTENT_PER_ACCOUNT") == "1"):
         _num_accs_pull = len(_accounts_list_for_ppa)
         videos_to_pull = sum(_per_account_ppa)
         if _has_ppa_overrides:
@@ -1139,9 +1150,16 @@ async def _auto_schedule_windows(app, chat_id):
     bot_cfg = app.bot_data.get("bot_config", {})
     tz = sched_mod.resolve_timezone(bot_cfg.get("timezone", "America/New_York"))
 
-    # Hardcoded windows for bare-mode auto-loop: 9-12 and 14-18 local time.
-    # First post lands in 9-12, second in 14-18.
-    windows = [((9, 0), (12, 0)), ((14, 0), (18, 0))]
+    # Windows: read from bot.json if present, else fallback to 9-12 / 14-18.
+    _cfg_windows = bot_cfg.get("windows") or []
+    if _cfg_windows:
+        windows = []
+        for _w in _cfg_windows:
+            _sh, _sm = (int(_x) for _x in str(_w["start"]).split(":"))
+            _eh, _em = (int(_x) for _x in str(_w["end"]).split(":"))
+            windows.append(((_sh, _sm), (_eh, _em)))
+    else:
+        windows = [((9, 0), (12, 0)), ((14, 0), (18, 0))]
 
     # Group queue items by post_num (same shape as manual /igschedule flow)
     by_post_num = {}

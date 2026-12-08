@@ -26,6 +26,7 @@ import link_downloader as link_dl_mod
 import sources as sources_mod
 import campaign_loop as loop_mod
 import iglogin_client as iglogin_mod
+import tiktok_client as tiktok_mod
 import scheduler as sched_mod
 import insights as insights_mod
 from r2 import upload_file, delete_file
@@ -680,9 +681,18 @@ async def cmd_igcampaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                 )
                             except Exception:
                                 pass
-                            # DON'T break — continue the loop to re-pull from source #0 with fresh sources.db
-                            # The _max_rotations safety limit prevents infinite loops
-                            continue
+                            # FIX(wrap-back): re-pull from source #0 NOW that sources.db is cleared, then break.
+                            # Single-source => advance_to_next_source() returns False every iteration, so without
+                            # this re-pull the loop just cleared+continued 10x and exited with _items=0
+                            # => spurious "No content available from any source".
+                            try:
+                                _reset_items = await asyncio.to_thread(sources_mod.pull_pool, _remaining)
+                                _items = _items + _reset_items
+                                _remaining = videos_to_pull - len(_items)
+                                log.info("SOURCE_ROTATION: after reset+clear, re-pulled " + str(len(_reset_items)) + " items; remaining=" + str(_remaining))
+                            except Exception:
+                                log.exception("SOURCE_ROTATION: re-pull after reset failed")
+                            break  # single-source: clear+re-pull done, no further rotation possible
                     except Exception:
                         log.exception("SOURCE_ROTATION: wrap-back failed")
                         break
@@ -1139,9 +1149,16 @@ async def _auto_schedule_windows(app, chat_id):
     bot_cfg = app.bot_data.get("bot_config", {})
     tz = sched_mod.resolve_timezone(bot_cfg.get("timezone", "America/New_York"))
 
-    # Hardcoded windows for bare-mode auto-loop: 9-12 and 14-18 local time.
-    # First post lands in 9-12, second in 14-18.
-    windows = [((9, 0), (12, 0)), ((14, 0), (18, 0))]
+    # Windows: read from bot.json if present, else fallback to 9-12 / 14-18.
+    _cfg_windows = bot_cfg.get("windows") or []
+    if _cfg_windows:
+        windows = []
+        for _w in _cfg_windows:
+            _sh, _sm = (int(_x) for _x in str(_w["start"]).split(":"))
+            _eh, _em = (int(_x) for _x in str(_w["end"]).split(":"))
+            windows.append(((_sh, _sm), (_eh, _em)))
+    else:
+        windows = [((9, 0), (12, 0)), ((14, 0), (18, 0))]
 
     # Group queue items by post_num (same shape as manual /igschedule flow)
     by_post_num = {}
@@ -1421,6 +1438,89 @@ def _active_ig_client(application):
     except Exception as e:
         log.exception(f"_active_ig_client: reconstruction failed, using startup client: {e}")
         return application.bot_data.get("iglogin"), False
+
+
+@admin_only
+async def cmd_tiktokconnect(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Generate a TikTok OAuth URL via the oauth-relay. Owner taps link, authorizes;
+    the relay poller auto-exchanges the code and links the account by username."""
+    _tt = context.application.bot_data.get("tiktok")
+    if _tt is None:
+        await update.message.reply_text(
+            "TikTok not configured for this bot.\n\n"
+            "Set TIKTOK_CLIENT_KEY, TIKTOK_CLIENT_SECRET, TIKTOK_REDIRECT_URI in .env."
+        )
+        return
+    _relay_bot = os.environ.get("OAUTH_BOT_ID", "").strip()
+    _relay_secret = os.environ.get("OAUTH_POLL_SECRET", "").strip()
+    if not (_relay_bot and _relay_secret):
+        await update.message.reply_text(
+            "TikTok connect requires the oauth-relay (OAUTH_BOT_ID + OAUTH_POLL_SECRET)."
+        )
+        return
+    state = tiktok_mod.build_relay_state(_relay_bot, "t", _relay_secret)
+    _pending = context.application.bot_data.setdefault("pending_oauth", {})
+    _now = time.time()
+    for _k in list(_pending):
+        if _now - _pending[_k].get("ts", 0) > 1200:
+            _pending.pop(_k, None)
+    _pending[state] = {"flow": "tiktok", "ts": _now}
+    url = _tt.build_authorize_url(state=state)
+    msg = (
+        "*TikTok OAuth link*\n\n"
+        "Send this to the TikTok account owner (Business/Creator account). They must:\n"
+        "1. Tap the link\n"
+        "2. Log in to their TikTok account\n"
+        "3. Tap *Authorize*\n"
+        "4. The relay auto-exchanges the code; you'll get a confirmation here.\n\n"
+        "The TikTok account links to the IG account with the same username, so each "
+        "scheduled post goes to both IG and TikTok.\n\n"
+        f"[Authorize on TikTok]({url})\n\nRaw URL:\n`{url}`"
+    )
+    await update.message.reply_text(msg, disable_web_page_preview=True)
+
+
+@admin_only
+async def cmd_tiktokstatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """List stored TikTok accounts + their link status."""
+    _tt = context.application.bot_data.get("tiktok")
+    if _tt is None:
+        await update.message.reply_text("TikTok not configured.")
+        return
+    tokens = _tt.list_tokens()
+    if not tokens:
+        await update.message.reply_text("No TikTok accounts connected. Use /tiktokconnect.")
+        return
+    lines = [f"TikTok accounts ({len(tokens)}):"]
+    for t in tokens:
+        oid = t.get("open_id", "?")
+        un = t.get("username", "?")
+        exp = (t.get("expires_at") or "?")[:10]
+        lines.append(f"  @{un} (open_id {oid}) exp={exp}")
+    await update.message.reply_text("\n".join(lines))
+
+
+@admin_only
+async def cmd_postnowtiktok(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Test post a video to TikTok. Usage: /postnowtiktok <video_url> <open_id> [caption]."""
+    _tt = context.application.bot_data.get("tiktok")
+    if _tt is None:
+        await update.message.reply_text("TikTok not configured.")
+        return
+    args = (update.message.text or "").split()
+    if len(args) < 3:
+        await update.message.reply_text("Usage: /postnowtiktok <video_url> <open_id> [caption...]")
+        return
+    video_url = args[1]
+    open_id = args[2]
+    caption = " ".join(args[3:]) if len(args) > 3 else ""
+    await update.message.reply_text(f"Posting to TikTok open_id {open_id}...")
+    try:
+        pid = await asyncio.to_thread(
+            _tt.publish_video, open_id, video_url, caption, None, 5, 72, None, None)
+        await update.message.reply_text(f"TikTok post SUCCESS: {pid}")
+    except Exception as e:
+        await update.message.reply_text(f"TikTok post failed: {e}")
 
 
 async def cmd_igconnect(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2336,6 +2436,33 @@ async def post_queue_item(app, queue_idx):
             sources_mod.record_posted_video(_acc, _rid, _rname, _src_idx, media_id)
         except Exception:
             log.debug("posted_videos: record skipped (non-critical)")
+        # --- TikTok mirror: post the SAME video to TikTok if a linked account exists.
+        # Link is by username (item["account"] == tiktok token username). TikTok is
+        # dormant (no client) on IG-only bots -> this block is skipped. A TT failure
+        # does NOT fail the IG post (already posted); it is recorded on the item.
+        _tt = app.bot_data.get("tiktok")
+        if _tt is not None and media_id:
+            _tt_rec = None
+            try:
+                for _t in _tt.list_tokens():
+                    if _t.get("username") == item.get("account"):
+                        _tt_rec = _t
+                        break
+            except Exception:
+                pass
+            if _tt_rec:
+                _tt_oid = _tt_rec["open_id"]
+                _tt_extra = os.environ.get("TIKTOK_HASHTAGS", "").strip()
+                _tt_cap = cap + ((" " + _tt_extra) if _tt_extra else "")
+                log.info("post_queue_item[%s]: mirroring to TikTok @%s (open_id %s)",
+                         queue_idx, item.get("account"), _tt_oid)
+                try:
+                    _tt_pid = await asyncio.to_thread(
+                        _tt.publish_video, _tt_oid, item["variant_url"], _tt_cap)
+                    sched_mod.update_item(queue_idx, {"tiktok_media_id": _tt_pid, "tiktok_error": None})
+                except Exception as _tte:
+                    log.warning("tiktok post failed for item %s: %s", queue_idx, _tte)
+                    sched_mod.update_item(queue_idx, {"tiktok_error": str(_tte)[:300]})
     else:
         state = sched_mod.update_item(queue_idx, {"status": "failed", "error": "Posting failed"})
 
@@ -3280,6 +3407,24 @@ def build_application(bot_config):
         )
         print(f"IGLogin OAuth enabled: app_id={_ig_app_id}, redirect_uri={_ig_redirect_uri}")
 
+        # --- TikTok Content Posting API client (optional; dormant unless
+        # TIKTOK_CLIENT_KEY/SECRET/REDIRECT_URI are set). Mirrors the iglogin
+        # init above. When absent, app.bot_data["tiktok"] stays None and every
+        # TikTok call site is a no-op, so existing IG-only bots are unaffected.
+        _tt_key = os.environ.get("TIKTOK_CLIENT_KEY", "").strip()
+        _tt_secret = os.environ.get("TIKTOK_CLIENT_SECRET", "").strip()
+        _tt_redirect = os.environ.get("TIKTOK_REDIRECT_URI", "").strip()
+        if _tt_key and _tt_secret and _tt_redirect:
+            _tt_tokens_path = os.path.join(
+                os.environ.get("REELSHIFT_DATA_DIR", "/data"), "state", "tiktok_tokens.json")
+            app.bot_data["tiktok"] = tiktok_mod.TikTokClient(
+                client_key=_tt_key, client_secret=_tt_secret,
+                redirect_uri=_tt_redirect, tokens_path=_tt_tokens_path,
+            )
+            print(f"TikTok Content Posting API enabled: client_key={_tt_key}, redirect_uri={_tt_redirect}")
+        else:
+            app.bot_data["tiktok"] = None
+
         # Schedule daily background refresh of IG Login tokens
         async def _iglogin_refresh_task(context=None):
             _ig = app.bot_data.get("iglogin")
@@ -3594,8 +3739,24 @@ def build_application(bot_config):
                         _pending.pop(_state, None)
                         await _relay_notify("IG connected (unified): " + ", ".join(_names))
                         log.info("relay poller: unified connected %s", ", ".join(_names))
+                    elif _flow == "t":
+                        _tt = app.bot_data.get("tiktok")
+                        if _tt is None:
+                            raise RuntimeError("no tiktok client configured (TIKTOK_CLIENT_KEY/SECRET/REDIRECT_URI)")
+                        if _mock:
+                            _record = {"open_id": "999000003", "username": "zzmock_tiktok"}
+                        else:
+                            _record = await asyncio.to_thread(_tt.exchange_code, _code)
+                        _oid = str(_record.get("open_id", "?"))
+                        _un = _record.get("username", "?")
+                        await _relay_notify(
+                            f"TikTok connected: @{_un} (open_id {_oid}). "
+                            f"Links to IG account @{_un} by username at post time."
+                        )
+                        log.info("relay poller: tiktok connected @%s (%s)", _un, _oid)
                     else:
                         _igc = app.bot_data.get("iglogin")
+
                         if _igc is None:
                             raise RuntimeError("no iglogin client")
                         if _mock:
@@ -3759,6 +3920,9 @@ def build_application(bot_config):
     app.add_handler(CommandHandler("addlink", cmd_addlink))
     app.add_handler(CommandHandler("igconnect", cmd_igconnect))
     app.add_handler(CommandHandler("igauth", cmd_igauth))
+    app.add_handler(CommandHandler("tiktokconnect", cmd_tiktokconnect))
+    app.add_handler(CommandHandler("tiktokstatus", cmd_tiktokstatus))
+    app.add_handler(CommandHandler("postnowtiktok", cmd_postnowtiktok))
     app.add_handler(CommandHandler("iglogintokens", cmd_iglogintokens))
     app.add_handler(CommandHandler("igconnectstop", cmd_igconnectstop))
     app.add_handler(CommandHandler("igconnectstatus", cmd_igconnectstatus))

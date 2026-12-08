@@ -305,6 +305,18 @@ def build_queue(accounts, num_videos, ppa):
         _posted_fn = None
         _remote_id_fn = None
 
+    # Recycle mode: the configured source pool is intentionally reused
+    # across campaigns, so per-account posted-video dedup must not shrink
+    # the queue. Example: 63 sources recycled for 66 accounts x 5 PPA.
+    try:
+        from sources.pool import get_source_config as _get_source_config
+        _recycle = bool((_get_source_config() or {}).get("recycle"))
+    except Exception:
+        _recycle = False
+    if _recycle:
+        _posted_fn = None
+        _remote_id_fn = None
+
     # Build remote_id list for each video_idx (lookup from source_items)
     # NOTE: build_queue doesn't receive `state` as a param — load it via load_state()
     _video_remote_ids = []
